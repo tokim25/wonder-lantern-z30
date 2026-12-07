@@ -66,6 +66,19 @@ if (len(set(_high)) != len(_high) or min(_high) < SLOT_COUNT or max(_high) >= HI
         or set(BLOCKS).intersection(HIGH_BLOCKS)):
     raise ValueError('High text slot blocks overlap or leave 256..299')
 BLOCKS.update(HIGH_BLOCKS)
+# Tracking box (experimental auto-arm, photo/auto_arm_ui.py): no free slot is left, so its page
+# borrows the research-only module host block (modules, 216..223), which normal and card builds
+# never have; menu/framework.py refuses a build with both. Six slots: title and root share one,
+# the rows use LABEL_SLOTS / MARK_SLOTS like focus limit.
+_mod = BLOCKS['modules'][0]
+AARM_BLOCKS = dict(aarm=(_mod, 1), aarm2=(_mod + 1, 1), aarm3=(_mod + 2, 1), aarm4=(_mod + 3, 1),
+                   aarm5=(_mod + 4, 1), aarm6=(_mod + 5, 1))
+_aarm = [base for base, size in AARM_BLOCKS.values()]
+_others = {s for k, (b, n) in BLOCKS.items() if k != 'modules' for s in range(b, b + n)}
+if (_others.intersection(_aarm) or STOCK_SLOTS.intersection(_aarm) or set(BLOCKS).intersection(AARM_BLOCKS)
+        or max(_aarm) >= _mod + BLOCKS['modules'][1]):
+    raise ValueError('Tracking box text slots leave the module host block or overlap other text')
+# Kept out of BLOCKS, whose entries never overlap; auto_arm_ui reads AARM_BLOCKS.
 
 
 def page_slots(name, rows):

@@ -25,7 +25,7 @@ from .slots import BLOCKS
 # A None title marks a member that is always a root row (the sound's own group page).
 CATEGORIES = (('photo', 'Photo', ('aspect', 'zebra', 'nef', 'isodbl')),
               ('effects', 'Image effects', ('plut', 'soft', 'skin', 'grain', 'stamp')),
-              ('focus', 'Focus & display', ('trk3d', 'afcol', 'aftrk', 'flock', 'level', 'portrait')),
+              ('focus', 'Focus & display', ('trk3d', 'afcol', 'aftrk', 'aarm', 'flock', 'level', 'portrait')),
               ('video', 'Video', ('bitrate', 'gyro')),
               ('sound', None, ('sound',)),
               ('net', None, ('netpr',)),     # v96: network priority, always a root row
@@ -138,8 +138,10 @@ def seed_record(plan, menu_object, callback, name):
         plan.edit(record, struct.pack('<I', callback | 1), name)
 
 
-def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=False, zebra=False, stamp=False, grain=False, plut=False, soft=False, skin=False, portrait=False, nef=False, gyro=False, trk3d=False, afcol=False, aftrk=False, flock=False, netpr=False, level=False, isodbl=False, fnkey=False, imenu=False, wireless=False, aspect_trace=False, aspect_border=False, aspect_border_diagnostic=False, aspect_border_lease=False, aspect_mask=False, aspect_mask_trial=False, precapture_probe=False, cmos_dump=False, cmos_trace=False, cmos_spi=False, cmos_window=False, lut_sd=False, lut_cube_text=None, lut_size=17,
+def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=False, zebra=False, stamp=False, grain=False, plut=False, soft=False, skin=False, portrait=False, nef=False, gyro=False, trk3d=False, afcol=False, aftrk=False, aarm=False, flock=False, netpr=False, level=False, isodbl=False, fnkey=False, imenu=False, wireless=False, aspect_trace=False, aspect_border=False, aspect_border_diagnostic=False, aspect_border_lease=False, aspect_mask=False, aspect_mask_trial=False, precapture_probe=False, cmos_dump=False, cmos_trace=False, cmos_spi=False, cmos_window=False, lut_sd=False, lut_cube_text=None, lut_size=17,
         build_tag='dev', resident_id=None, feature_count=None):
+    if aarm and modules:
+        raise ValueError('The tracking box borrows the module host text slots: no module_host with auto-arm')
     if lut_sd and (wireless or bitrate or precapture_probe):
         raise ValueError('SD LUT research menu requires the independent experimental page slot')
     if precapture_probe and (wireless or bitrate):
@@ -153,7 +155,7 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         raise ValueError('Wireless research menu and bitrate menu currently share one owned page slot')
     bitrate = bitrate or wireless or precapture_probe or lut_sd or cmos_dump
     # A menu tab is always grouped, so its root has the status page even without feature pages.
-    grouped = bool(menu_tab or modules or bitrate or aspect or zebra or fnkey or imenu or stamp or grain or plut or soft or skin or portrait or nef or gyro or trk3d or afcol or aftrk or flock or netpr or level or isodbl)
+    grouped = bool(menu_tab or modules or bitrate or aspect or zebra or fnkey or imenu or stamp or grain or plut or soft or skin or portrait or nef or gyro or trk3d or afcol or aftrk or aarm or flock or netpr or level or isodbl)
     if not (sound or grouped):
         raise ValueError('The extension menu needs the shutter sound or at least one feature page')
     if sound:
@@ -207,7 +209,7 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         sizes.update(ensure=sizes['ensure'] + 32)
     # Research builds keep their single-purpose page inside the custom menu only.
     present = {key for key, on in dict(modules=modules, bitrate=bitrate, aspect=aspect, zebra=zebra, fnkey=fnkey, stamp=stamp, grain=grain, plut=plut, soft=soft, skin=skin,
-               portrait=portrait, nef=nef, gyro=gyro, trk3d=trk3d, afcol=afcol, aftrk=aftrk, flock=flock, netpr=netpr, level=level, isodbl=isodbl, sound=sound and grouped).items() if on}
+               portrait=portrait, nef=nef, gyro=gyro, trk3d=trk3d, afcol=afcol, aftrk=aftrk, aarm=aarm, flock=flock, netpr=netpr, level=level, isodbl=isodbl, sound=sound and grouped).items() if on}
     root_keys, categories = root_layout(present) if grouped else ([], [])
     card = bool(getattr(plan, 'card', False))
     status = None
@@ -278,6 +280,8 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
     child_templates = {i: plan.alloc(struct.pack('<11I', (i << 16) | 2, 0, 0, 0, tables[i],
                                                 0, 0, 0, 0, 0, metas[i])) for i in own_indexes[1:]}
     def declare(index):
+        if index in tables:
+            raise ValueError(f'Menu page {index} is declared twice')
         tables[index], metas[index] = plan.alloc(bytes(32)), plan.alloc(bytes(28))
         child_templates[index] = plan.alloc(struct.pack('<11I',
             (index << 16) | 2, 0, 0, 0, tables[index], 0, 0, 0, 0, 0, metas[index]))
@@ -380,6 +384,10 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         # AF-C tracking: a direct photo-menu row and a row of the focus category.
         from ..photo import af_tracker_ui as at
         register('aftrk', at, at.ROWS, restore=('aftrk_restore',))
+    if aarm:
+        # Tracking box (experimental auto-arm): a row of the focus category only.
+        from ..photo import auto_arm_ui as aa
+        register('aarm', aa, aa.ROWS, restore=('aarm_restore',))
     if flock:
         # Focus limit: a row of the focus category; the payload keeps its own file.
         from ..photo import focus_lock_ui as fl
