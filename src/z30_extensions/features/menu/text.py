@@ -51,6 +51,7 @@ TRANSLATIONS = {
     'Glow': ('光晕', '光暈'),
     'Style': ('风格', '風格'),
     'Strength': ('强度', '強度'),
+    'LUT strength': ('LUT 强度', 'LUT 強度'),
     'Soft focus': ('柔焦', '柔焦'),
     'White Mist': ('白柔', '白柔'),
     'Black Mist': ('黑柔', '黑柔'),
@@ -72,6 +73,21 @@ TRANSLATIONS = {
     'Reset this lens': ('重置此镜头', '重置此鏡頭'),
     'Network priority': ('网络优先级', '網路優先級'),
     'Level type': ('水平线类型', '水平線類型'),
+    'Custom DISP': ('自定义 DISP', '自訂 DISP'),
+    'Level': ('水平线', '水平線'),
+    'Histogram': ('直方图', '直方圖'),
+    'Detailed info': ('详细信息', '詳細資訊'),
+    'Simple': ('简洁', '簡潔'),
+    'Stock lvl': ('原厂水平', '原廠水平'),
+    'Hist': ('直方图', '直方圖'),
+    'Hist+Stock': ('直方图+原厂', '直方圖+原廠'),
+    'Hist+Type A': ('直方图+Type A', '直方圖+Type A'),
+    'Detail': ('详细', '詳細'),
+    'Detail+Stock': ('详细+原厂', '詳細+原廠'),
+    'Detail+Type A': ('详细+Type A', '詳細+Type A'),
+    'Detail+Hist': ('详细+直方图', '詳細+直方圖'),
+    'All (Stock)': ('全部(原厂)', '全部(原廠)'),
+    'All (Type A)': ('全部(Type A)', '全部(Type A)'),
     'ISO x2: Auto': ('连按ISO切换自动', '連按ISO切換自動'),
     'Default': ('默认', '預設'), 'High': ('较高', '較高'), 'Aggressive': ('更高', '更高'),
     'Reset all lenses': ('重置所有镜头', '重置所有鏡頭'),
@@ -105,8 +121,7 @@ TRANSLATIONS = {
     'Built in': ('固件内置', '韌體內建'),
     'Saved': ('已保存', '已儲存'),
     'Not saved': ('未保存', '未儲存'),
-    'Select sound': ('选择声音', '選擇聲音'),
-    'Sound enabled': ('声音开关', '聲音開關'),
+    'Volume': ('音量', '音量'),
     'Enabled': ('启用声音', '啟用聲音'),
     'Sound file': ('声音文件', '聲音檔案'),
     'Preview sound': ('播放声音', '播放聲音'),
@@ -181,7 +196,7 @@ def prepare(plan, functions):
         raise ValueError('Unexpected native Unicode style')
     runtime_style = slot_base + 0xe10 + UNICODE_STYLE*16
     functions['text'] = plan.alloc(bytes(192))
-    functions['text_ascii'] = plan.alloc(bytes(224))
+    functions['text_ascii'] = plan.alloc(bytes(320))
     functions['text_bind'] = plan.alloc(bytes(160))
     functions['text_entry'] = functions['text']
     functions['entry_select'] = plan.alloc(bytes(128))
@@ -208,8 +223,10 @@ def prepare(plan, functions):
         done: pop {{r4-r6,pc}};
     '''
     plan.put(functions['text'], assemble(code, functions['text'], 192))
-    # ABI module output remains ASCII. Chinese fonts consume UTF-16, so
-    # convert a bounded copy rather than interpreting pairs of ASCII bytes.
+    # Runtime text (module output, card mod menus): ASCII in other languages; in Chinese
+    # UTF-8 (Core API v6 mod menus pass Chinese text), converted to a bounded UTF-16 copy
+    # for the Chinese fonts. ASCII is its own UTF-8. Sequences past the BMP and broken
+    # ones show '?'; a stray continuation byte is skipped.
     code = f'''
         push {{r4-r6,lr}}; sub sp,#56; mov r4,r0; mov r5,r1; mov r6,r2;
         {c('r0',LANGUAGE_KEY)} {native(0x10465984)}
@@ -218,13 +235,24 @@ def prepare(plan, functions):
         hans: movs r6,#{HANS_FONT}; b chinese;
         hant: movs r6,#{HANT_FONT};
         chinese: mov r0,sp; movs r2,#24;
-        copy: ldrb r1,[r4],#1; strh r1,[r0],#2; cmp r1,#0; beq put;
+        copy: ldrb r1,[r4],#1; cmp r1,#0x80; blo store;
+        cmp r1,#0xC0; blo copy;
+        cmp r1,#0xE0; bhs three;
+        ldrb r3,[r4]; and r12,r3,#0xC0; cmp r12,#0x80; bne bad; adds r4,#1;
+        and r1,r1,#0x1F; and r3,r3,#0x3F; orr r1,r3,r1,lsl #6; b store;
+        three: cmp r1,#0xF0; bhs bad;
+        ldrb r3,[r4]; and r12,r3,#0xC0; cmp r12,#0x80; bne bad;
+        ldrb lr,[r4,#1]; and r12,lr,#0xC0; cmp r12,#0x80; bne bad; adds r4,#2;
+        and r1,r1,#0x0F; and r3,r3,#0x3F; and lr,lr,#0x3F;
+        lsls r1,r1,#12; orr r1,r1,r3,lsl #6; orr r1,r1,lr; b store;
+        bad: movs r1,#63;
+        store: strh r1,[r0],#2; cmp r1,#0; beq put;
         subs r2,#1; bne copy; movs r1,#0; strh r1,[r0];
         put: mov r0,sp; mov r1,r5; movs r2,#{UNICODE_STYLE}; {native(0x10454f5a)}
         {c('r0',runtime_style)} strb r6,[r0];
         done: add sp,#56; pop {{r4-r6,pc}};
     '''
-    plan.put(functions['text_ascii'], assemble(code, functions['text_ascii'], 224))
+    plan.put(functions['text_ascii'], assemble(code, functions['text_ascii'], 320))
     return TextResources(plan)
 
 

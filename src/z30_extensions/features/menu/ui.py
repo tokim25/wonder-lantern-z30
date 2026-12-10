@@ -95,24 +95,29 @@ def ui_code(f, strings, errors, anchor_table, template, child_templates, pages=(
             {c('r2',offset)}b add_page;"""
         route_extra += f"beq owned;{c('r2',offset)}add r2,r0,r2;cmp r4,r2;"
         # Root row: open the category at its first row with the focus in its list.
-        refresh_status = call('labels') if ckey == 'status' else ''
+        refresh_status = call('labels') + call('status_info') if ckey == 'status' else ''
         action_extra = f"""cmp r5,#{cat['root_row']};bne not_cat_{ckey};{refresh_status}{list_top(offset, 'r4')}
             movs r0,#2;{c('r1',index)}{native(0x1045f732)}
             {c('r0',offset)}add r0,r4,r0;{c('r1',cat['first_id_word'])}ldr r1,[r1];{native(0x1045d54c)}
             b done;not_cat_{ckey}:""" + action_extra
         category_actions += f"""{c('r0',index)}cmp r6,r0;bne not_cat_{ckey}_page;
             {''.join(category_rows.get(ckey, ()))}b done;not_cat_{ckey}_page:"""
+    status_draw = ''
     if status:
         s, card = status['strings'], status['card']
         def put(string, slot):
             load_slot = f'movw r1,#{slot};' if slot >= 256 else f'movs r1,#{slot};'
             return f"{c('r0',s[string])}{load_slot}movs r2,#0;{call('text')}"
-        from .framework import STATUS_LABEL_SLOTS as L, STATUS_VALUE_SLOTS as V, STATUS_ROOT_VALUE_SLOT, CARD_LOADED
+        from .framework import (STATUS_LABEL_SLOTS as L, STATUS_VALUE_SLOTS as V, STATUS_ROOT_VALUE_SLOT,
+                                CARD_LOADED, STATUS_SHARED_ROWS)
         from ..card.loader import CELL
-        category_labels += ''.join(put(key, L[key]) for key in status['system'])
-        category_labels += put('host_value', V['host'])
-        category_labels += put('copyright_value', V['copyright'])
-        category_labels += put('project_value', V['project'])
+        category_labels += ''.join(put(key, L[key]) for key in status['system'] if key not in STATUS_SHARED_ROWS)
+        # The info rows sit in a shared slot pool (menu/slots.py choice6): written only while the
+        # Status page draws, never by the global refresh, which every extension page runs.
+        code['status_info'] = f"""push {{r4,lr}};
+            {''.join(put(key, L[key]) + put(f'{key}_value', V[key]) for key in status['system'] if key in STATUS_SHARED_ROWS)}
+            pop {{r4,pc}};"""
+        status_draw = f"ldrh r0,[r4,#2];{c('r1',status['index'])}cmp r0,r1;bne status_done;{call('status_info')}status_done:"
         if status.get('banner_debug'):
             # Diagnostic builds: the ready banner's readout instead of the build tag.
             category_labels += f"{invoke(status['banner_debug']['text'])}movs r1,#{V['version']};movs r2,#0;{call('text')}"
@@ -220,15 +225,20 @@ def ui_code(f, strings, errors, anchor_table, template, child_templates, pages=(
     # Menu tab builds: the root's empty widget over the feature pages' back button.
     blank_bind = (f"ldr r1,[r4,#12];{c('r0',ROOT_BLANK_OBJECT)}{native(0x10454210)}cmp r0,#0;beq blank_done;"
                   f"movs r1,#{EMPTY_SLOT};{call('text_bind')}blank_done:") if ensure_root else ''
+    # Pages whose rows sit in slots written only while they draw (page['draw'](page object)):
+    # the scrolling Photo LUT list writes the rows on screen.
+    page_draw = ''.join(f"ldrh r0,[r4,#2];{constant('r1',page['index'])}cmp r0,r1;bne {page['key']}_drawn;"
+                        f"mov r0,r4;{invoke(f[page['draw']])}{page['key']}_drawn:"
+                        for page in pages if page.get('draw'))
     code['render']=f"""
-            push {{r4-r8,lr}};mov r4,r0;{call('labels')}
+            push {{r4-r8,lr}};mov r4,r0;{call('labels')}{status_draw}{page_draw}
             ldr r5,[r4,#36];cmp r5,#0;beq done;ldr r6,[r4,#40];movs r7,#0;
             next_row:ldrh r0,[r6,#20];cmp r7,r0;bhs header;
-            mov r0,r5;movs r1,#1;mov r2,r7;{native(0x1045745e)} mov r8,r0;
+            mov r0,r5;movs r1,#1;mov r2,r7;{native(0x1045745e)} movs r8,r0;beq no_label;
             ldr r0,[r6,#12];movs r1,#28;mla r0,r7,r1,r0;ldr r1,[r0];mov r0,r8;{call('text_bind')}
-            mov r0,r5;mov r1,r7;movs r2,#0;{native(0x104574a8)} mov r8,r0;
+            no_label:mov r0,r5;mov r1,r7;movs r2,#0;{native(0x104574a8)} movs r8,r0;beq no_value;
             ldr r0,[r6,#12];movs r1,#28;mla r0,r7,r1,r0;ldr r1,[r0,#20];mov r0,r8;{call('text_bind')}
-            adds r7,#1;b next_row;
+            no_value:adds r7,#1;b next_row;
             header:ldr r1,[r4,#12];{c('r0',0xa18)}{native(0x10454210)}
             cmp r0,#0;beq done;mov r8,r0;
             mov r0,r8;ldr r1,[r6,#8];ldr r1,[r1];{call('text_bind')}
@@ -237,6 +247,8 @@ def ui_code(f, strings, errors, anchor_table, template, child_templates, pages=(
             movs r1,#{POPUP_BODY_SLOT};{call('text_bind')}
             sidebar:{blank_bind}
             {sidebar_refresh}
+            ldr r1,[r4,#12];cmp r1,#0;beq done;movs r0,#4;{native(0x10454210)}
+            cmp r0,#0;beq done;mov r8,r0;movs r1,#1;{native(0x104546b0)}mov r0,r8;{native(0x10454226)}
             done:movs r0,#0;pop {{r4-r8,pc}};
         """
 
@@ -250,7 +262,10 @@ def ui_code(f, strings, errors, anchor_table, template, child_templates, pages=(
             {category_actions} {action_extra} {sound.action_controls if sound else ''}
             redraw:ldr r0,[r4,#{RESULT}];cmp r0,#0;beq render_page;
             mov r0,r8;{call('show_error')}b done;
-            render_page:mov r0,r8;{call('render')}
+            render_page:{call('labels')}
+            ldrh r1,[r8,#2];movs r0,#2;{native(0x1045f732)}
+            ldr r0,[r8,#40];ldr r0,[r0,#12];movs r1,#28;mla r0,r5,r1,r0;ldr r1,[r0,#24];
+            mov r0,r8;{native(0x1045d54c)}b done;
             draw:{c('r0',0x10453ac3)}movs r1,#3;movs r2,#7;{native(0x10453fac)}
             done:movs r0,#0;pop {{r4-r8,pc}};
         """

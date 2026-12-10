@@ -330,10 +330,22 @@ def build_card(source, preset, resident, menu_tab=False, build_tag='dev', ready_
                              core_api=core_api)
         links[base] = plan
     first, second, third = (links[b] for b in (LINK_BASE,) + CHECK_BASES)
+    patch, summary = link_plans(first, second, third, resident, universal)
+    report.update(card=summary)
+    return patch, report
+
+
+def link_plans(first, second, third, resident, universal=False, name='tail'):
+    """Card Plans linked at LINK_BASE and both CHECK_BASES -> (CardPatch, summary).
+
+    Derives tail and edit relocations from the first two links and checks that they
+    reproduce the third. Edits must expect the resident's bytes, except that a patch
+    may take over the resident loader trigger (IMU_SITE) and the resident PTP lookup
+    (debug_ptp.LOOKUP): those edits expect what the resident EG holds there."""
     _check_capabilities(first, resident)
     delta = CHECK_BASES[0] - LINK_BASE
     moved = CHECK_BASES[1] - LINK_BASE
-    tail_relocs = find_relocs(first.tail, second.tail, delta)
+    tail_relocs = find_relocs(first.tail, second.tail, delta, name)
     edits = []
     for edit, other in zip(first.edits, second.edits):
         if (other.offset, other.expected, other.name) != (edit.offset, edit.expected, edit.name):
@@ -354,11 +366,11 @@ def build_card(source, preset, resident, menu_tab=False, build_tag='dev', ready_
                               edit.replacement, relocs, edit.name))
     if len(first.edits) != len(second.edits) or len(first.ram_edits) != len(second.ram_edits):
         raise ValueError('Edits differ between links')
-    for (address, expected, replacement, name), other in zip(first.ram_edits, second.ram_edits):
-        if other[:2] != (address, expected) or other[3] != name:
+    for (address, expected, replacement, what), other in zip(first.ram_edits, second.ram_edits):
+        if other[:2] != (address, expected) or other[3] != what:
             raise ValueError('RAM edits differ between links')
         edits.append(CardEdit(address, expected, replacement,
-                              find_relocs(replacement, other[2], delta, name), name))
+                              find_relocs(replacement, other[2], delta, what), what))
     init = []
     for a, b, c in zip(first.init_functions, second.init_functions, third.init_functions):
         offset = (a & ~1) - LINK_BASE
@@ -376,10 +388,25 @@ def build_card(source, preset, resident, menu_tab=False, build_tag='dev', ready_
             raise ValueError(f'{edit.name}: relocations do not reproduce the third link')
     _check_overlaps(edits)
     patch = CardPatch(0 if universal else resident.identity, bytes(first.tail), tail_relocs, edits, init)
-    report.update(card=dict(tail_bytes=len(patch.tail), tail_relocs=len(tail_relocs),
-                            edits=len(edits), ram_edits=len(first.ram_edits), init_functions=len(init),
-                            edit_relocs=sum(len(e.relocs) for e in edits), universal=bool(universal)))
-    return patch, report
+    return patch, dict(tail_bytes=len(patch.tail), tail_relocs=len(tail_relocs),
+                       edits=len(edits), ram_edits=len(first.ram_edits), init_functions=len(init),
+                       edit_relocs=sum(len(e.relocs) for e in edits), universal=bool(universal))
+
+
+def link_standalone(source, resident, add_features, name='patch', init_count=None):
+    """A WL.PATCH from ADD_FEATURES(plan) alone (research and debug patches): link it at the
+    three bases and run link_plans. INIT_COUNT: the number of load-time functions it must have.
+    Returns (CardPatch, features of the first link)."""
+    from .plan import Plan
+    plans = []
+    for base in (LINK_BASE,) + CHECK_BASES:
+        plan = Plan(source, tail_base=base, card=True)
+        add_features(plan)
+        plans.append(plan)
+    patch, _ = link_plans(*plans, resident, name=name)
+    if init_count is not None and len(patch.init) != init_count:
+        raise ValueError(f'{name}: expected {init_count} load-time function(s), got {len(patch.init)}')
+    return patch, plans[0].features
 
 
 def _check_overlaps(edits):
@@ -493,6 +520,106 @@ def parse(blob, known=card_loader.SECTIONS + (META,)):
     return patch
 
 
+LINK_MAGIC = struct.pack('<2I', 0x4B4C4C57, 0x31304953)   # wl_link_desc_t magic0/magic1 ("WLLKSI01")
+SITE_STRUCT = struct.Struct('<IIBBHIHH32s')                # wl_site_t (52 bytes)
+IMPORT_STRUCT = struct.Struct('<IIi')                      # wl_import_t (12 bytes)
+SITE_KINDS = {1: 'jump', 2: 'ptr32'}
+
+
+@dataclass
+class ModSite:
+    name: str               # exported hook site ("wl.stock")
+    kind: str               # 'jump' / 'ptr32'
+    length: int             # bytes replaced
+    target: int             # tail offset of the function / object the site points at (Thumb bit kept)
+    offset: int = 0         # tail offset of its wl_site_t
+
+
+@dataclass
+class ModImport:
+    name: str
+    addend: int
+    offset: int = 0         # tail offset of its wl_import_t (value is its first word)
+
+
+def mod_links(patch):
+    """The named hook sites and imports of a C mod (Core API v5), from its tail:
+    ([ModSite], [ModImport]). Empty for mods without them and for WL.PATCH."""
+    tail, base = patch.tail, patch.link_base
+    at = tail.find(LINK_MAGIC)
+    if at < 0 or at % 4:
+        return [], []
+
+    def offset(pointer, size=1):
+        off = pointer - base
+        if not 0 <= off <= len(tail) - size:
+            raise ValueError(f'Mod link table points outside the tail ({pointer:#x})')
+        return off
+
+    def name_at(pointer):
+        off = offset(pointer)
+        end = tail.find(b'\0', off)
+        if end < 0 or end - off > 63:
+            raise ValueError(f'Mod link name at {pointer:#x} is not a C string')
+        return tail[off:end].decode('ascii')
+
+    sites_lo, sites_hi, imports_lo, imports_hi = struct.unpack_from('<4I', tail, at + 8)
+    sites, imports = [], []
+    for pointer in range(sites_lo, sites_hi, SITE_STRUCT.size):
+        name, target, kind, length, *_ = SITE_STRUCT.unpack_from(tail, offset(pointer, SITE_STRUCT.size))
+        if kind not in SITE_KINDS:
+            raise ValueError(f'Mod site {name_at(name)!r} has an unknown kind {kind}')
+        sites.append(ModSite(name_at(name), SITE_KINDS[kind], length, target - base, pointer - base))
+    for pointer in range(imports_lo, imports_hi, IMPORT_STRUCT.size):
+        _, name, addend = IMPORT_STRUCT.unpack_from(tail, offset(pointer, IMPORT_STRUCT.size))
+        imports.append(ModImport(name_at(name), addend, pointer - base))
+    return sites, imports
+
+
+def link_problems(patch, exports):
+    """What keeps a mod's names from resolving against EXPORTS (name -> (address, stock bytes),
+    e.g. CameraProfile.export or a Core report's 'stock'): [] when the Core can link it."""
+    sites, imports = mod_links(patch)
+    problems = []
+    for imp in imports:
+        if imp.name not in exports:
+            problems.append(f'needs {imp.name!r}, which this body does not export')
+    for site in sites:
+        if site.name not in exports:
+            problems.append(f'hooks {site.name!r}, which this body does not export')
+            continue
+        address, stock_length = exports[site.name][0], exports[site.name][1]
+        if not 0 < site.length <= min(stock_length, 16):
+            problems.append(f'replaces {site.length} bytes of {site.name!r}, which exports {stock_length}')
+        elif site.kind == 'ptr32' and site.length != 4:
+            problems.append(f'{site.name!r}: a ptr32 site replaces 4 bytes')
+        elif site.kind == 'jump':
+            need = 8 if address % 4 == 0 else 10
+            if address % 2 or site.length < need or (site.length - need) % 2:
+                problems.append(f'{site.name!r}: a jump at {address:#x} needs {need} (+2n) bytes, not {site.length}')
+    return problems
+
+
+def site_edits(patch, profile, base=None):
+    """The CardEdits a mod's sites make on PROFILE's body once its tail sits at BASE
+    (default: its link base), as the SDK entry stub writes them. Raises ValueError when
+    a name does not resolve."""
+    from .assembly import jump
+    problems = link_problems(patch, {name: (address, len(stock)) for name, (address, stock) in
+                                     ((n, profile.export(n)) for n in profile.exports)})
+    if problems:
+        raise ValueError('; '.join(problems))
+    base = patch.link_base if base is None else base
+    edits = []
+    for site in mod_links(patch)[0]:
+        address, stock = profile.export(site.name)
+        target = base + site.target
+        replacement = (jump(address, target & ~1, site.length) if site.kind == 'jump'
+                       else struct.pack('<I', target))
+        edits.append(CardEdit(address, stock[:site.length], replacement, [], name=site.name))
+    return edits
+
+
 def target_address(address, size):
     """Where the loader writes `size` bytes for runtime `address`, or None."""
     if card_loader.CODE_LO <= address and address + size <= card_loader.CODE_HI:
@@ -538,13 +665,14 @@ LOG_PATH = Path('Z30') / 'WL.LOG'
 LUT_DIR = Path('Z30') / 'LUT'
 
 
+def _log_fields(line):
+    return dict(token.split('=', 1) for token in line.split() if '=' in token)
+
+
 def parse_loader_log(text):
-    """Parse one line of Z30/WL.LOG written by the camera's resident loader."""
-    fields = {}
-    for token in (text or '').strip().split():
-        if '=' in token:
-            k, v = token.split('=', 1)
-            fields[k] = v
+    """Parse the resident loader's line of Z30/WL.LOG (the first line; Core's lines follow it)."""
+    lines = [line for line in (text or '').splitlines() if line.strip()]
+    fields = _log_fields(lines[0]) if lines and not lines[0].startswith(('CORE', 'MOD ')) else {}
     if 'S' not in fields:
         return None
     out = dict(status_code=int(fields['S'], 16), raw=fields)
@@ -555,6 +683,33 @@ def parse_loader_log(text):
         out['loader_version'] = f'{(code >> 8) & 0xFF}.{code & 0xFF}'
     if 'R' in fields:
         out['resident_id'] = int(fields['R'], 16)
+    return out
+
+
+CORE_STATUS_BITS = {1: 'crash-loop guard skipped every mod (.BOOTING was left from the last boot)',
+                    2: 'sealed'}
+
+
+def parse_wl_log(text):
+    """Parse all of Z30/WL.LOG: the loader's line, then Core's CORE line and one MOD line per
+    MODS.LST entry (core_rt.c core_write_log). Returns dict(loader, core, mods); core is None
+    when Core wrote nothing (no mods listed, or the WL.PATCH has no Core)."""
+    out = dict(loader=parse_loader_log(text), core=None, mods=[])
+    if out['loader']:
+        out['loader']['status'] = card_loader.RESULTS.get(out['loader']['status_code'], 'unknown')
+    for line in (text or '').splitlines():
+        if line.startswith('CORE'):
+            f = {k: int(v, 16) for k, v in _log_fields(line).items()}
+            out['core'] = dict(api_version=f.get('A'), loaded=f.get('N'), listed=f.get('L'), status=f.get('X', 0),
+                               flags=[text for bit, text in CORE_STATUS_BITS.items() if f.get('X', 0) & bit])
+        elif line.startswith('MOD '):
+            parts = line.split()
+            f = {k: int(v, 16) for k, v in _log_fields(line).items()}
+            code = f.get('S')
+            out['mods'].append(dict(file=parts[1] if len(parts) > 1 and '=' not in parts[1] else '',
+                                    status_code=code, status=card_loader.RESULTS.get(code, 'unknown'),
+                                    loaded=code == 1, base=f.get('B'), tail_size=f.get('T'),
+                                    edits=f.get('E'), detail=f.get('F')))
     return out
 
 
@@ -758,16 +913,20 @@ def default_build_tag():
     return f'{datetime.date.today():%m-%d} {version or "app"}'
 
 
-def kit_outputs(folder, patch_only=False, loader_only=False):
+def kit_outputs(folder, patch_only=False, loader_only=False, mods=()):
+    """Files a kit writes. MODS: ModFile list (mod_set) whose Z30/MODS files come with WL.PATCH."""
     folder = Path(folder)
     resident = [folder / RESIDENT_NAME, folder / REPORT_NAME]
     patch = [folder / PATCH_PATH]
+    if mods and not loader_only:
+        from . import mod_set
+        patch += [folder / path for path in mod_set.files(mods)]
     return patch if patch_only else resident if loader_only else resident + patch
 
 
 def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, build_tag=None,
               ready_banner=True, banner_debug=False, loader_only=False, rebuild_resident=False,
-              ptp_xfer=False, overwrite=False):
+              ptp_xfer=False, overwrite=False, core_api=False, mods=()):
     """Write FOLDER/EG209020.BIN + .json + Z30/WL-LOADER.JSON (resident loader EG) and FOLDER/Z30/WL.PATCH.
 
     With patch_only only WL.PATCH is written, built for the resident EG already in
@@ -776,18 +935,30 @@ def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, bu
     rebuild_resident, a FOLDER without the resident EG gets a card file for the
     resident EG this program builds (in memory, never written): the resident EG is
     built deterministically from the stock firmware, so that is the one flashed from
-    this program. Never overwrites a file unless overwrite=True."""
+    this program. Never overwrites a file unless overwrite=True.
+
+    MODS (Phase 5): mod specs for mod_set.load (catalog names, .c or .PAT files, or
+    ModFile objects); they need and imply core_api. Their .PAT files and MODS.LST go to
+    FOLDER/Z30/MODS after every mod passed mod_set.check against this WL.PATCH."""
+    from . import mod_set
     from .container import CONTAINER_SHA256, extract_eg
     folder = Path(folder)
     eg, meta, patch_path = folder / RESIDENT_NAME, folder / REPORT_NAME, folder / PATCH_PATH
     loader_info_path = folder / LOADER_INFO_PATH
     if patch_only and loader_only:
         raise ValueError('patch_only and loader_only exclude each other')
+    mods = [] if loader_only else [m if isinstance(m, mod_set.ModFile) else mod_set.load(m) for m in mods]
+    core_api = bool(core_api or mods)
     if not overwrite:
-        existing = [str(path) for path in kit_outputs(folder, patch_only, loader_only) if path.exists()]
+        existing = [str(path) for path in kit_outputs(folder, patch_only, loader_only, mods) if path.exists()]
         if existing:
             raise ValueError(f'Refusing to overwrite: {", ".join(existing)}')
     stock = extract_eg(Path(source_path).read_bytes())
+    from .platform import profile as camera_profile
+    profile = camera_profile.get()
+    problems = profile.verify(stock)
+    if problems:
+        raise ValueError(f'{profile.model} {profile.firmware} profile: ' + '; '.join(problems))
     resident_from = 'built'
     if patch_only:
         present = [path.exists() for path in (eg, meta)]
@@ -810,8 +981,11 @@ def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, bu
         patch, card_report = build_card(stock, preset, resident, menu_tab=menu_tab,
                                         build_tag=tag,
                                         ready_banner=ready_banner, banner_debug=banner_debug,
-                                        ptp_xfer=ptp_xfer)
+                                        ptp_xfer=ptp_xfer, core_api=core_api)
         blob = pack(patch)
+        if mods:
+            mod_set.check(mods, card_report['features'].get('core_api'), patch.edits)
+    restore = _restore_check(stock, resident, None if loader_only else patch, mods, resident_from == 'built')
     folder.mkdir(parents=True, exist_ok=True)
     written = []
     text_mode = 'w' if overwrite else 'x'
@@ -821,6 +995,10 @@ def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, bu
         report['container_sha256'] = CONTAINER_SHA256
         if card_report:
             report['card_patch'] = dict(presets=presets, menu_tab=menu_tab, **card_report['card'])
+            core = card_report['features'].get('core_api')
+            if core:    # what mods can rely on (tools/build_mod.py --check --kit)
+                report['card_patch']['core_api'] = dict(api_version=core['api_version'], flags=core['flags'],
+                                                        max_mods=core['max_mods'], stock=core.get('stock', {}))
         with meta.open(text_mode, encoding='utf-8', newline='\n') as f:
             f.write(json.dumps(report, indent=2, ensure_ascii=False) + '\n')
         with eg.open(bin_mode) as f:
@@ -834,7 +1012,28 @@ def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, bu
         with patch_path.open(bin_mode) as f:
             f.write(blob)
         written.append(patch_path)
+        for relative, data in (mod_set.files(mods) if mods else {}).items():
+            path = folder / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open(bin_mode) as f:
+                f.write(data)
+            written.append(path)
     return dict(resident=resident, resident_from=resident_from, resident_sha256=hashlib.sha256(resident.image).hexdigest(),
                 patch_bytes=None if blob is None else len(blob),
                 card=card_report and card_report['card'],
-                enabled=card_report.get('enabled_features', []) if card_report else [], written=written)
+                enabled=card_report.get('enabled_features', []) if card_report else [], written=written,
+                core_api=bool(card_report and 'core_api' in card_report['features']),
+                mods=[m.describe() for m in mods], restore=restore, profile=profile.key)
+
+
+def _restore_check(stock, resident, patch, mods, check_resident):
+    """Reverse-restore check (restore_check) of what a kit writes; raises before anything is written."""
+    from . import restore_check
+    results = [restore_check.check_resident(stock, resident.image, resident.report)] if check_resident else []
+    if patch is not None:
+        named = [('WL.PATCH', patch)] + [(m.name, parse(m.blob)) for m in mods]
+        results += restore_check.check_card(resident.image, named, resident.identity)
+    problems = [p for r in results for p in r.problems]
+    if problems:
+        raise ValueError('Reverse-restore check failed: ' + '; '.join(problems[:8]))
+    return [r.describe() for r in results]

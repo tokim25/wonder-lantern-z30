@@ -371,6 +371,10 @@ class EndToEndTest(unittest.TestCase):
         fixture.call(int(plut_row_fn2['choose'], 16))
         self.assertEqual(properties[0x1144], 0)
         self.assertEqual(fixture.call(shadow, (0x1144,)), fz.PLUT_PSEUDO)
+        # The camera has been up for 5 s: the first hud_tick (IMU task, BOOT_LOAD_AFTER_MS) has
+        # filled the slot cache, so the UI paths below never scan the card.
+        fixture.call(hud_tick)
+        self.assertEqual(vg_calls, [])
         # Hold Fn2 + main dial forward (0x46) in photo live view -> switches OFF -> slot 2, updates MP01 + LV refresh + draws HUD.
         fixture.u.mem_write(fz.MODE + 0x44, b'\0')
         fixture.u.mem_write(fz.FN2_HOLD_ADDR, struct.pack('<H', fz.FN_HOLD_MASK))
@@ -385,6 +389,9 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(hud_pixels % 256, 0)
         self.assertEqual(struct.unpack('<I', fixture.u.mem_read(hud_state, 4))[0], pl.HUD_SHOWING)
         self.assertTrue(any(fixture.u.mem_read(hud_pixels, 256)))
+        # Direct builds: hud_tick first loads the boot LUT preview once (e83b416) and draws
+        # nothing before that; this camera has been up for a while, so that is done.
+        fixture.u.mem_write(hud_state + 8, struct.pack('<I', 1))
         fixture.call(hud_tick)
         self.assertEqual(vg_calls, ['image'])
         fixture.u.mem_write(pl.MS_CLOCK, struct.pack('<I', 8500))

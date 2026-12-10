@@ -8,14 +8,15 @@ from .build import build, PRESETS, resolve_presets
 from .container import extract_eg, CONTAINER_SHA256
 
 PRESET_LABELS = {
-    'full': '全部二十三项功能，包含自定义画幅与半透明遮幅、照片斑马纹（含 Fn 键切换）、i 菜单第 2 页、照片 LUT、胶片风格日期水印、胶片颗粒、竖拍显示、NEF 压缩菜单、陀螺仪电子防抖、3D 跟踪、对焦框颜色、AF-C 增强、对焦范围锁、Type A 水平仪、双击 ISO 切换自动 ISO 及焦距显示',
-    'liveview-dual': '直方图与水平仪同屏，新增全信息 DISP 页',
+    'full': '全部二十四项功能，包含自定义 DISP（每页直方图、水平仪含 Type A、详细 / 简洁信息）、自定义画幅与原生黑边取景、照片斑马纹（含 Fn 键切换）、i 菜单第 2 页、照片 LUT、胶片风格日期水印、胶片颗粒、竖拍显示、NEF 压缩菜单、陀螺仪电子防抖、3D 跟踪、对焦框颜色、AF-C 增强、对焦范围锁、双击 ISO 切换自动 ISO 及焦距显示',
+    'liveview-dual': '直方图与水平仪同屏，新增全信息 DISP 页；已被 custom-disp 取代，不含在 full 中，不能与 custom-disp 同选',
+    'custom-disp': '自定义 DISP：对焦与显示 → 自定义 DISP 里为 DISP 0–3 每页单独设置水平仪（关闭 / 原厂 / Type A）、直方图和详细 / 简洁信息，DISP 4 仍是关闭显示屏；关闭时与原厂完全相同，设置存在 Z30/WL.CFG；包含在 full 中，取代 liveview-dual 和 level-type-a',
     'shutter-sound': '自定义电子快门声音',
     'm900': 'M 档 900 秒曝光',
     'mtp-fast': 'MTP 属性列表加速',
     'video-rot': '视频自动方向；锁定开始录制时的方向',
     'bitrate-slowmo-uncap': '机内码率档位与记忆；放宽慢动作时长和文件限制',
-    'aspect-profiles': '自定义照片画幅与半透明遮幅，保留原厂内部网格',
+    'aspect-profiles': '自定义照片画幅，取景由相机原生裁切并显示原厂黑边（同原厂 1:1 / 16:9），保留原厂内部网格',
     'photo-zebra': '照片取景斑马纹；独立开关，复用原厂样式和阈值，并在自定义设定 f2 的 Fn1/Fn2 列表中增加“加亮显示”一键开关',
     'wifi-5ghz': 'Wi-Fi 5 GHz 地区解锁；全部有效配置请求 US/-1，包含在 full 中',
     'portrait-ui': '竖拿相机时照片取景信息改为竖版，转动后自动重排，默认关闭；包含在 full 中',
@@ -37,7 +38,7 @@ PRESET_LABELS = {
     'af-tracker': 'AF-C 跟踪：照片模式自动区域 AF-C 半按时，跟踪器按画面记住相机最初对上的区域并带着对焦点和绿格跟着它走；无法跟踪的场景交还原厂 AF；丢了就让相机重选，原区域回来时自动跟回；拍摄菜单里只有 关闭 / 开启（框组固定 3x3，默认开启）；包含在 full 中',
     'af-priority': '实验性：连续对焦任务 CONTAF / AF_AREA 优先级从 24 / 18 提到 15（高于主体识别工作任务，仍低于取景流水线），让 AF-C 周期少等识别；只能整机刷写，不含在 full 中',
     'focus-lock': '对焦范围锁与距离显示：照片取景时转动对焦环显示 EXPEED 7 式距离标尺和 x.x m；菜单 对焦范围锁 里可以把当前距离设为这支镜头的近限 / 远限，AF 不会越过；每支镜头（按序列号）单独记在卡上 WL-FOCUS.CFG；不报告距离的第三方镜头不可用；包含在 full 中',
-    'level-type-a': 'Type A 水平仪：对焦与显示 → 水平线类型 选 Type A 时，照片后屏的原厂水平仪换成 EXPEED 7（Z8）式样（贯穿屏幕的横滚线、随俯仰移动的短标，放平变绿）；默认原厂；需要 focus-lock；卡加载版不含；包含在 full 中',
+    'level-type-a': 'Type A 水平仪：对焦与显示 → 水平线类型 选 Type A 时，照片后屏的原厂水平仪换成 EXPEED 7（Z8）式样（贯穿屏幕的横滚线、随俯仰移动的短标，放平变绿）；默认原厂；需要 focus-lock；卡加载版不含；不含在 full 中（custom-disp 已按页提供 Type A），不能与 custom-disp 同选',
     'iso-double-click': '双击 ISO 切换自动 ISO：拍摄画面上快速按两下 ISO 按钮，照片模式切换"ISO 感光度自动控制"开 / 关，视频模式切换 M 档的自动 ISO；按住 ISO 转拨盘照旧；照片 → 连按ISO切换自动 可选开启 / 关闭（默认开启）；卡加载版不含；包含在 full 中',
     'af-frame-colour': '对焦框颜色改为类似尼康 EXPEED 7 机型（Z9、Z8、Z6III 等）的风格：跟踪框和人物 / 动物框平时白色，半按对上绿色、没对上红色，AF-S 和 AF-C 相同；录像模式的人物 / 动物框为白色；AF-C 普通自动区域框对上时绿色；其他框不变；照片拍摄菜单里可选开启 / 关闭（默认开启）；包含在 full 中',
 }
@@ -93,23 +94,50 @@ def main(argv=None):
                              'photo-zebra includes an independent photo live-view switch; '
                              'date-stamp and portrait-ui are off until chosen in the camera menu; legacy alias: modular')
     parser.add_argument('--interactive', action='store_true', help='Prompt for presets even when stdin is redirected')
-    parser.add_argument('--source', type=Path, required=True, help='Original Z_30_0120.bin, SHA-256 checked before decoding')
+    parser.add_argument('--source', type=Path, help='Original Z_30_0120.bin, SHA-256 checked before decoding')
     parser.add_argument('--extracted-eg', action='store_true', help='Developer mode: input is an extracted stock EG module')
-    parser.add_argument('--output', type=Path, required=True,
+    parser.add_argument('--output', type=Path,
                         help='New output path (with --card: a folder); existing files are refused')
     parser.add_argument('--card', action='store_true',
                         help='Build the card kit instead: OUTPUT/EG209020.BIN (resident loader EG, flashed once) '
                              'and OUTPUT/Z30/WL.PATCH (the features, copied to the SD card)')
+    parser.add_argument('--core-api', action='store_true',
+                        help='With --card: build WL.PATCH with the card Core API (needs arm-none-eabi-gcc); '
+                             'implied by --mod')
+    parser.add_argument('--mod', action='append', default=[], metavar='MOD',
+                        help='With --card: add a card mod (a name from mods/, a .c file or a .PAT file; '
+                             'NAME=MOD sets its 8.3 file name) to OUTPUT/Z30/MODS with MODS.LST; repeatable')
+    parser.add_argument('--list-mods', action='store_true', help='List the mods of mods/ and exit')
     parser.add_argument('--patch-only', action='store_true',
                         help='With --card: only OUTPUT/Z30/WL.PATCH, for the resident EG in OUTPUT; '
                              'without one there, for the resident EG this program builds (not written)')
     args = parser.parse_args(argv)
+    if args.list_mods:
+        from . import mod_set
+        found = mod_set.catalog()
+        for name, path in found.items():
+            print(f'{name:16} {mod_set.short_name(name):13} {path.relative_to(mod_set.ROOT).as_posix()}')
+        if not found:
+            print('No mods/ folder (packaged app): pass .PAT files to --mod')
+        return 0
+    if args.source is None or args.output is None:
+        parser.error('--source and --output are required')
     if args.patch_only and not args.card:
         parser.error('--patch-only needs --card')
+    if (args.mod or args.core_api) and not args.card:
+        parser.error('--mod and --core-api need --card')
+    mods = []
     if args.card:
         if args.extracted_eg:
             parser.error('--card needs the original Z_30_0120.bin')
-        existing = [str(p) for p in card.kit_outputs(args.output, args.patch_only) if p.exists()]
+        try:
+            from . import mod_set
+            for spec in args.mod:
+                name, _, target = spec.rpartition('=') if '=' in spec and not Path(spec).exists() else ('', '', spec)
+                mods.append(mod_set.load(target, name or None))
+        except (ValueError, OSError) as error:
+            parser.exit(1, f'Build failed: {error}\n')
+        existing = [str(p) for p in card.kit_outputs(args.output, args.patch_only, mods=mods) if p.exists()]
         if existing:
             parser.error('Already exists; choose a fresh folder (or move the old Z30/WL.PATCH away): '
                          + ', '.join(existing))
@@ -129,7 +157,7 @@ def main(argv=None):
         print('Enabled features: ' + ', '.join(features))
         if args.card:
             kit = card.write_kit(args.source, selected, args.output, patch_only=args.patch_only,
-                                 rebuild_resident=args.patch_only)
+                                 rebuild_resident=args.patch_only, core_api=args.core_api, mods=mods)
         else:
             report, metadata = build_to_files(args.source, selected, args.output, args.extracted_eg)
     except (ValueError, OSError) as error:
@@ -137,7 +165,12 @@ def main(argv=None):
     if args.card:
         for path in kit['written']:
             print(f'Built {path}')
-        print(f'Resident id {kit["resident"].identity:#010x}; WL.PATCH {kit["patch_bytes"]} bytes')
+        print(f'Resident id {kit["resident"].identity:#010x}; WL.PATCH {kit["patch_bytes"]} bytes'
+              + (' with the Core API' if kit['core_api'] else ''))
+        for mod in kit['mods']:
+            print(f'Mod {mod["file"]}: {mod["name"] or mod["mod_id"]} v{mod["version"]} (Core API v{mod["min_core_api"]}+)')
+        for line in kit['restore']:
+            print(f'Reverse-restore {line}')
         if kit['resident_from'] == 'program':
             print('Built for the resident EG this program builds (no EG209020.BIN in the output folder).')
         if not args.patch_only:

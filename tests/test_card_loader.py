@@ -46,6 +46,7 @@ class Camera:
         self.files, self.pool_fail = files, pool_fail
         self.open_files, self.next_fd = {}, 3
         self.allocations, self.freed, self.syncs, self.log = [], [], [], b''
+        self.cache_ops = []          # (address, length) of each clean+invalidate
         self.ipi_locked, self.ipi_stops, self.peer_ctx = False, 0, None
         self.accel = 1
         self.read_fail_at = None    # read number that fails: a card that is not ready yet
@@ -55,6 +56,7 @@ class Camera:
             cl.READ: self.read, cl.CLOSE: self.close, cl.FD_CLOSE: self.fd_close,
             cl.FD_WRITE: self.fd_write, cl.POOL_ALLOC: self.alloc, cl.POOL_FREE: self.free,
             cl.ACCEL_READ: lambda: self.accel,
+            cl.CACHE_CI: self.cache_ci,
             cl.IPI_LOCK: self.ipi_lock, cl.IPI_CALL: self.ipi_call,
             cl.IPI_WAIT_DONE: self.ipi_wait_done, cl.IPI_UNLOCK: self.ipi_unlock,
             # focus-lock's on-load call reads A:\\WL-FOCUS.CFG through the raw open: no such file
@@ -127,6 +129,10 @@ class Camera:
         path = self.open_files[fd][0]
         self.files[path] += bytes(self.uc.mem_read(buf, size))
         self.uc.mem_write(out, struct.pack('<I', size))
+        return 0
+
+    def cache_ci(self):
+        self.cache_ops.append((self.r(UC_ARM_REG_R0), self.r(UC_ARM_REG_R1)))
         return 0
 
     def alloc(self):
@@ -236,7 +242,7 @@ class CardLoaderTests(unittest.TestCase):
         cls.info = int(loader['info'], 16)
         # Without the ready banner: its load-time function changes memory the Python
         # reference loader (no load-time calls) does not; test_ready_banner_is_armed covers it.
-        cls.patch, _ = card.build_card(cls.stock, 'full', cls.resident, ready_banner=False)
+        cls.patch, cls.patch_report = card.build_card(cls.stock, 'full', cls.resident, ready_banner=False)
         cls.blob = card.pack(cls.patch)
 
     def camera(self, blob=None, **kw):
@@ -283,10 +289,19 @@ class CardLoaderTests(unittest.TestCase):
         tail_alloc, tail_size = cam.allocations[1]
         self.assertEqual(temp_size, len(self.blob) - card.HEADER.size)
         self.assertTrue(tail_alloc <= base and base + len(self.patch.tail) <= tail_alloc + tail_size)
-        # Python reference on the same starting memory.
+        # Python reference on the same starting memory. on_load (photo_lut boot_preview) scans
+        # the 16 LUT slots into its tail cache, so verify that cache separately and compare the rest.
         reference = ReferenceMemory(self.image, base, len(self.patch.tail))
         card.load(self.patch, reference, base, self.rid)
-        self.assertEqual(cam.read_mem(base, len(self.patch.tail)), reference.read(base, len(self.patch.tail)))
+        actual = bytearray(cam.read_mem(base, len(self.patch.tail)))
+        expected = bytearray(reference.read(base, len(self.patch.tail)))
+        plut_info = self.patch_report['features'].get('photo_lut', {})
+        if 'slot_cache' in plut_info:
+            from z30_extensions.features.photo.photo_lut import CACHE_BYTES
+            cache_off = int(plut_info['slot_cache'], 16) - card.CHECK_BASES[-1]
+            self.assertEqual(struct.unpack_from('<I', actual, cache_off)[0], 1)
+            actual[cache_off:cache_off + CACHE_BYTES] = expected[cache_off:cache_off + CACHE_BYTES]
+        self.assertEqual(actual, expected)
         for edit in self.patch.edits:
             target = card.target_address(edit.address, len(edit.expected))
             self.assertEqual(cam.read_mem(target, len(edit.expected)), reference.read(target, len(edit.expected)),
@@ -313,7 +328,14 @@ class CardLoaderTests(unittest.TestCase):
     def test_ready_banner_is_armed(self):
         from z30_extensions.features.card import ready_banner
         patch, report = card.build_card(self.stock, 'full', self.resident)
-        self.assertEqual(report['card']['init_functions'], 4)      # level-type-a + photo-lut + focus-lock + ready-banner
+        # menu framework boot ensure (first) + level-type-a + photo-lut + focus-lock + ready-banner
+        self.assertEqual(report['card']['init_functions'], 5)
+        # The menu state block is made before every other load-time function (photo LUT slot
+        # scan, mods): a MENU press during them must never run ensure()'s card reads on the UI task.
+        framework = report['features']['menu_framework']
+        framework_base = (int(framework['boot_ensure'], 16) & ~1) - patch.init[0]
+        self.assertEqual((int(report['features']['ready_banner']['on_load'], 16) & ~1) - patch.init[-1],
+                         framework_base)
         self.assertIn('level_type_a', report['features'])
         self.assertIn('iso_double_click', report['features'])
         self.assertTrue(report['features']['focus_lock']['readout'])
@@ -333,8 +355,8 @@ class CardLoaderTests(unittest.TestCase):
     def test_focus_lock_card_without_banner_still_loads_settings(self):
         patch, report = card.build_card(self.stock, 'focus-lock', self.resident, ready_banner=False)
         self.assertTrue(report['features']['focus_lock']['readout'])
-        self.assertEqual(report['card']['init_functions'], 1)
-        self.assertEqual(len(patch.init), 1)
+        self.assertEqual(report['card']['init_functions'], 2)       # menu boot ensure + focus-lock
+        self.assertEqual(len(patch.init), 2)
 
     @unittest.skip('ready_banner.REPAINT_TRIGGER is off (camera, 2026-11-25)')
     def test_ready_banner_repaint_trigger(self):
@@ -579,6 +601,9 @@ class CardLoaderTests(unittest.TestCase):
         base, tsize, edits, detail = struct.unpack('<4I', cam.read_mem(diag_buf, 16))
         self.assertEqual((base & 0xFFFF, tsize, edits, detail), (0, len(sec_patch.tail), len(sec_patch.edits), 0))
         self.assertEqual(len(cam.freed), 1)  # transient body buffer freed
+        # v2.5: the body block (DMA target of READ) is cleaned+invalidated before and after the read.
+        body = cam.allocations[0]
+        self.assertEqual(cam.cache_ops, [(body[0], body[1])] * 2)
 
     def test_firmware_version_suffix_hook(self):
         from z30_extensions.features.card import firmware_banner as fb

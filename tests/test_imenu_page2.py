@@ -35,7 +35,9 @@ NAVIGATE = 0x1051B654
 DESCRIPTOR_PHOTO = 0x1074A188 + 24      # kind 1: the photo i menu in shooting
 STOCK_DEFAULTS = [0x1F, 0x15, 0x0E, 0x26, 0x20, 0x01, 0x24, 0x16, 0x1B, 0x00, 0x23, 0x0F]
 FAKE_ROWS = 0x50007000
-PAGE2_DEFAULTS = [0x07, 0x0B, 0x18, 0x06, 0x19, 0x13, 0x0D, 0x03, 0x1D, 0x11, 0x28, 0x29]
+# The first 12 list items not on page 1 and not a carrier our items borrow (0x06 / 0x13 since
+# soft focus and skin softening, 79bec10): imenu_page2.page2_defaults().
+PAGE2_DEFAULTS = [0x07, 0x0B, 0x18, 0x19, 0x0D, 0x03, 0x1D, 0x11, 0x28, 0x29, 0x2A, 0x08]
 
 
 def record(codes, magic=ip.MAGIC):
@@ -101,6 +103,8 @@ class PageTest(unittest.TestCase):
             elif direction == 1 and fx.cursor < 6:
                 fx.cursor += 6
             fx.ret(1)
+        # dly_tsk(ms): the native live-view aspect switch waits once between two custom areas.
+        stub(0x1021994A, lambda: (fx.log.append(('sleep', u.reg_read(UC_ARM_REG_R0))), fx.ret(0)))
         stub(ip.CURRENT, lambda: fx.ret(fx.cursor))
         stub(NAVIGATE, navigate)
         stub(ip.GRID_SUBSTATE, lambda: fx.ret(0))
@@ -129,6 +133,38 @@ class PageTest(unittest.TestCase):
 
     def state(self, fx):
         return fx.state + self.offset
+
+    # Dynamic carriers (badbc8d): every photo grid build (its first cell) lends each of our
+    # items on the grid a free stock carrier of CARRIER_POOL; a carrier record is
+    # (code, index, kind, slot_address, stock_descriptor, title_entry, stock_title, refs, ref_count, flags).
+    def carriers(self, fx):
+        table = int(self.feature['carrier_table'], 16)
+        return [struct.unpack('<10I', fx.u.mem_read(table + 40 * k, 40)) for k in range(len(self.feature['carrier_pool']))]
+
+    def build_grid(self, fx, page, codes=None, overrides=None, descriptor=DESCRIPTOR_PHOTO, cell_index=0):
+        if codes is not None:
+            fx.u.mem_write(self.state(fx) + ip.CODES, bytes(codes))
+        if overrides is not None:
+            fx.u.mem_write(self.state(fx) + ip.OVERRIDES, bytes(overrides))
+        self.set_page(fx, page)
+        fx.u.reg_write(UC_ARM_REG_R4, descriptor)
+        fx.u.reg_write(UC_ARM_REG_R5, cell_index)
+        fx.block(ip.BUILD[0], ip.BUILD[0] + 10)
+        return fx.u.reg_read(UC_ARM_REG_R0)
+
+    def lent(self, fx):
+        """{item key: its carrier record} for the items lent a carrier now."""
+        bits = fx.word(self.offset + ip.LENT)
+        slots = list(fx.u.mem_read(self.state(fx) + ip.LENT_CARRIER, len(ip.EXTENSIONS)))
+        records = self.carriers(fx)
+        out = {}
+        for key, b in self.feature['borrows'].items():
+            if bits & b['bit']:
+                self.assertNotEqual(slots[b['ext_idx']], 0, key)
+                out[key] = records[slots[b['ext_idx']] - 1]
+            else:
+                self.assertEqual(slots[b['ext_idx']], 0, key)
+        return out
 
     def page(self, fx):
         return fx.word(self.offset + ip.PAGE)
@@ -299,9 +335,9 @@ class PageTest(unittest.TestCase):
         return {item['key']: item for item in self.feature['items']}
 
     def test_items_follow_the_build(self):
-        self.assertEqual(list(self.items()), ['aspect', 'grain', 'plut', 'stamp'])
+        self.assertEqual(list(self.items()), ['aspect', 'grain', 'plut', 'stamp', 'soft', 'skin'])
         first = int(self.report['features']['menu_tab']['first_image'], 16) + 6   # after the tab icon
-        self.assertEqual([int(i['image'], 16) for i in self.items().values()], [first, first + 1, first + 2, first + 3])
+        self.assertEqual([int(i['image'], 16) for i in self.items().values()], [first + n for n in range(6)])
 
     def test_lookup_icons_and_mark(self):
         fx = self.fixture({}, {})
@@ -321,7 +357,9 @@ class PageTest(unittest.TestCase):
         codes[0:3] = [0x50, 0x51, 0x53]
         fx.u.mem_write(self.state(fx) + ip.CODES, bytes(codes))
         self.set_page(fx, 1)
-        for index, expected in ((0, 0x0C), (1, 0x21), (2, 0x1A), (3, PAGE2_DEFAULTS[3])):
+        # The first free carriers of CARRIER_POOL in order (0x0C, 0x1A, then 0x06: the date stamp
+        # needs a carrier with a generic sub-page); the first cell's build makes the lends.
+        for index, expected in ((0, 0x0C), (1, 0x1A), (2, 0x06), (3, PAGE2_DEFAULTS[3])):
             fx.u.reg_write(UC_ARM_REG_R4, DESCRIPTOR_PHOTO)
             fx.u.reg_write(UC_ARM_REG_R5, index)
             fx.block(ip.BUILD[0], ip.BUILD[0] + 10)
@@ -365,7 +403,7 @@ class PageTest(unittest.TestCase):
             controls = struct.unpack('<I', fx.u.mem_read(header + 12, 4))[0]
             rows = struct.unpack('<H', fx.u.mem_read(header + 20, 2))[0]
             self.assertEqual(controls, int(tables['ascii' if language == 3 else 'unicode'], 16))
-            self.assertEqual(rows, 35 + 4)                  # our rows on both pages
+            self.assertEqual(rows, 35 + len(self.items()))  # our rows on both pages
             self.assertEqual(fx.texts, [i['slot'] for i in self.items().values()])
         im, original = Image(self.image), Image(self.stock + b'\0\0')
         stock_controls = original.read(original.words(header, 7)[3], 35 * 28)
@@ -379,7 +417,7 @@ class PageTest(unittest.TestCase):
 
     def test_choose_our_rows(self):
         thunks = self.feature['thunks'][ip.LIST_ROWS:]
-        self.assertEqual(len(thunks), 4)
+        self.assertEqual(len(thunks), len(self.items()))
         for item, thunk in zip(self.items().values(), thunks):
             for page in (0, 1):
                 files = {}
@@ -435,7 +473,7 @@ class PageTest(unittest.TestCase):
         good = [0] * 12
         good[0] = 0x51
         self.assertEqual(self.overrides(self.fixture({CFG_CAMERA_PATH: unified_record(good, magic=ip.MAGIC1)}, {})), good)
-        for bad in (0x07, 0x54, 0x60, 0xFF):                  # a stock item, not an item of this build, beyond
+        for bad in (0x07, 0x56, 0x60, 0xFF):                  # a stock item, not an item of this build, beyond
             codes = list(good)
             codes[11] = bad
             fx = self.fixture({CFG_CAMERA_PATH: unified_record(codes, magic=ip.MAGIC1)}, {})
@@ -444,18 +482,16 @@ class PageTest(unittest.TestCase):
 
     def test_page1_lends(self):
         fx = self.fixture({}, {})
-        u = fx.u
-        a = self.aspect()
         overrides = [0] * 12
         overrides[4] = 0x50
-        u.mem_write(self.state(fx) + ip.OVERRIDES, bytes(overrides))
-        self.set_page(fx, 0)
-        u.reg_write(UC_ARM_REG_R4, DESCRIPTOR_PHOTO)
-        u.reg_write(UC_ARM_REG_R5, 0)
-        fx.block(ip.BUILD[0], ip.BUILD[0] + 10)
-        self.assertEqual(fx.word(self.offset + ip.LENT) & a['bit'], a['bit'])
-        slot = ip.SUB_DESCRIPTORS + 0x34 * 4
-        self.assertEqual(struct.unpack('<I', u.mem_read(slot, 4))[0], int(a['descriptor'], 16))
+        self.build_grid(fx, 0, overrides=overrides)
+        a = self.aspect()
+        lent = self.lent(fx)
+        self.assertEqual(list(lent), ['aspect'])
+        self.assertEqual(fx.word(self.offset + ip.LENT), a['bit'])
+        record = lent['aspect']
+        copy = self.state(fx) + ip.EXT_DESCS + 48 * a['ext_idx']
+        self.assertEqual(struct.unpack('<I', fx.u.mem_read(record[3], 4))[0], copy)
 
     def test_our_cells_are_always_available(self):
         properties = {ip.FIRST_KEY + i: STOCK_DEFAULTS[i] for i in range(12)}
@@ -489,112 +525,131 @@ class PageTest(unittest.TestCase):
                 self.assertEqual(state, 0 if ours else 1, (page, kind, cell))
 
 
-    def test_ok_lends_the_sub_page_to_the_date_stamp(self):
+    def test_ok_on_our_cells(self):
+        # OK on a cell of ours (aspect, grain, the date stamp, ...) enters our native State-2
+        # strip, never a lent stock sub-page; stock cells run the stock handler.
         fx = self.fixture({}, {})
         u = fx.u
-        slot = ip.SUB_DESCRIPTORS + ip.STAMP_KIND * 4
-        stock_descriptor = struct.unpack('<I', u.mem_read(slot, 4))[0]
-        ours = int(self.feature['borrows']['stamp']['descriptor'], 16)
-        from test_fn_zebra import Image
-        im = Image(self.image)
-        words = im.words(ours, 6)
-        self.assertEqual(words[:3], (ip.STAMP_KIND, ip.VKEY_STAMP, ip.VKEY_STAMP))
-        self.assertEqual(im.words(words[3], 4)[1:], (2, ip.STAMP_KIND, ip.VKEY_STAMP))
-        full, stock_words = im.words(ours, 8), im.words(stock_descriptor, 8)
-        self.assertEqual(full[4:7], stock_words[4:7])   # handler and the +0x18 callback
-        self.assertEqual(full[7], 0)                    # no +0x1C value callback
-        # The stock handler after the replayed prologue: record that it was reached (r5 = cell).
         u.hook_add(UC_HOOK_CODE, lambda uc, a, s, d: (fx.log.append(('stock', u.reg_read(UC_ARM_REG_R5))),
                                                       u.reg_write(UC_ARM_REG_R0, 0x77),
                                                       u.reg_write(UC_ARM_REG_PC, ip.OK[0] + 0x136 | 1)),
                    begin=ip.OK[0] + 10, end=ip.OK[0] + 10)
+        u.hook_add(UC_HOOK_CODE, lambda uc, a, s, d: (fx.log.append(('strip', u.reg_read(UC_ARM_REG_R0))), fx.ret(0)),
+                   begin=ip.STRIP_ENTER, end=ip.STRIP_ENTER)
         codes = list(PAGE2_DEFAULTS)
-        codes[2] = 0x53
+        codes[0:3] = [0x50, 0x51, 0x53]
         u.mem_write(self.state(fx) + ip.CODES, bytes(codes))
-        for page, substate, cell in itertools.product((0, 1), (0, 0x30), (2, 3, 4)):
+        for page, substate, cell in itertools.product((0, 1), (0, 0x30), (0, 1, 2, 3)):
             self.set_page(fx, page)
             u.mem_write(ip.IMENU + 1, bytes([substate]))
-            u.mem_write(slot, struct.pack('<I', 0xDEAD))
             fx.cursor, fx.log = cell, []
-            self.assertEqual(fx.call(ip.OK[0]), 0x77)
-            self.assertEqual(fx.log, [('stock', cell)])
-            lent = page == 1 and substate == 0 and cell == 2
-            self.assertEqual(struct.unpack('<I', u.mem_read(slot, 4))[0], ours if lent else stock_descriptor,
-                             (page, substate, cell))
-        # The next grid build decides the lend for the whole grid (test_lend_follows_the_page).
-        self.set_page(fx, 0)
-        u.mem_write(slot, struct.pack('<I', ours))
-        u.reg_write(UC_ARM_REG_R4, DESCRIPTOR_PHOTO)
-        u.reg_write(UC_ARM_REG_R5, 0)
-        fx.block(ip.BUILD[0], ip.BUILD[0] + 10)
-        self.assertEqual(struct.unpack('<I', u.mem_read(slot, 4))[0], stock_descriptor)
+            strip = page == 1 and substate == 0 and cell < 3
+            self.assertEqual(fx.call(ip.OK[0]), 0 if strip else 0x77, (page, substate, cell))
+            self.assertEqual(fx.log, [('strip', 2)] if strip else [('stock', cell)], (page, substate, cell))
+
+    def test_lut_title_is_the_lut_name_slot(self):
+        # The LUT cell's title entry points at the dynamic name slot (287), and every grid build
+        # writes the current LUT there, so stock title redraws (grid focus and the dial strip)
+        # show the LUT name, not the item name.
+        fx = self.fixture({}, {})
+        u = fx.u
+        writes = []
+        text_ascii = int(self.report['features']['menu_framework']['functions']['text_ascii'], 16) & ~1
+        u.hook_add(UC_HOOK_CODE, lambda uc, a, s, d: (
+            writes.append((bytes(u.mem_read(u.reg_read(UC_ARM_REG_R0), 16)).split(b'\0')[0], u.reg_read(UC_ARM_REG_R1))),
+            fx.ret(0)), begin=text_ascii, end=text_ascii)
+        codes = list(PAGE2_DEFAULTS)
+        codes[0] = 0x52
+        self.build_grid(fx, 1, codes)
+        lent = self.lent(fx)
+        self.assertIn('plut', lent)
+        self.assertEqual(struct.unpack('<3I', u.mem_read(lent['plut'][5], 12))[2], ip.PLUT_TITLE_SLOT)
+        self.assertIn((b'LUT: OFF', ip.PLUT_TITLE_SLOT), writes)
+        writes.clear()
+        self.build_grid(fx, 1, PAGE2_DEFAULTS)                               # LUT not on the grid
+        self.assertEqual(writes, [])
 
     def test_lend_follows_the_page(self):
         properties = {}
         fx = self.fixture({}, properties)
         u = fx.u
-        slot = ip.SUB_DESCRIPTORS + ip.STAMP_KIND * 4
-        stock_descriptor = struct.unpack('<I', u.mem_read(slot, 4))[0]
-        ours = int(self.feature['borrows']['stamp']['descriptor'], 16)
-        title = int(self.feature['borrows']['stamp']['title_entry'], 16)
-        cell = int(self.feature['borrows']['stamp']['cell_images'], 16)
-        refs = int(self.feature['borrows']['stamp']['refs'], 16)
-        widgets = [struct.unpack('<3I', u.mem_read(refs + 12 * k, 12)) for k in range(self.feature['borrows']['stamp']['ref_count'])]
-        self.assertEqual(len(widgets), 8)
-        self.assertTrue(all(struct.unpack('<2I', u.mem_read(w, 8)) == (table, n) for w, table, n in widgets))
-        stamp_slot = self.items()['stamp']['slot']
-        stock = (stock_descriptor, (0x24, 1, 0x557), tuple((table, n) for _, table, n in widgets))
-        self.assertEqual(tuple(struct.unpack('<3I', u.mem_read(title, 12))), stock[1])
+        stock_records = self.carriers(fx)
+        borrows = self.feature['borrows']
 
-        def build(page, codes, language=26, descriptor=DESCRIPTOR_PHOTO, cell_index=0):
+        def snapshot():
+            out = []
+            for rec in self.carriers(fx):
+                refs = [struct.unpack('<3I', u.mem_read(rec[7] + 12 * k, 12)) for k in range(rec[8])]
+                out.append((struct.unpack('<I', u.mem_read(rec[3], 4))[0], struct.unpack('<3I', u.mem_read(rec[5], 12)),
+                            tuple(struct.unpack('<2I', u.mem_read(w, 8)) for w, _, _ in refs)))
+            return out
+        stock = snapshot()
+        for rec, (descriptor, title, widgets) in zip(stock_records, stock):
+            self.assertEqual(descriptor, rec[4])
+            self.assertEqual(title[1:], (1, rec[6]))                         # stock title kind and text
+            self.assertTrue(widgets)
+
+        def build(page, codes, language=26, **kw):
             properties[0x1400] = language
-            self.set_page(fx, page)
-            u.mem_write(self.state(fx) + ip.CODES, bytes(codes))
-            u.reg_write(UC_ARM_REG_R4, descriptor)
-            u.reg_write(UC_ARM_REG_R5, cell_index)
-            fx.block(ip.BUILD[0], ip.BUILD[0] + 10)
-            strips.append(struct.unpack('<2H', u.mem_read(0xC1871D20, 4)))
-            return (struct.unpack('<I', u.mem_read(slot, 4))[0], struct.unpack('<3I', u.mem_read(title, 12)),
-                    tuple(struct.unpack('<2I', u.mem_read(w, 8)) for w, _, _ in widgets))
-        strips = []
-        with_stamp = list(PAGE2_DEFAULTS)
-        with_stamp[5] = 0x53
-        lent = lambda kind: (ours, (0x24, kind, stamp_slot), tuple((cell, 2) for _ in widgets))
-        self.assertEqual(build(1, with_stamp), lent(3))
-        self.assertEqual(build(1, with_stamp, language=3), lent(2))
-        self.assertEqual(build(0, with_stamp), stock)                        # page 1 is stock
-        self.assertEqual(build(1, with_stamp, language=27), lent(3))
-        self.assertEqual(build(1, PAGE2_DEFAULTS), stock)                    # no date stamp on page 2
-        both = list(with_stamp)
-        both[6] = 0x1A
-        self.assertEqual(build(1, both), stock)                              # a real carrier item cell
-        self.assertEqual(build(1, with_stamp), lent(3))
-        self.assertEqual(build(0, with_stamp, cell_index=3), lent(3))        # only the first cell decides
-        self.assertEqual(build(0, with_stamp, descriptor=0x1074A188 + 48), lent(3))   # not the photo grid
-        self.assertEqual(build(0, with_stamp), stock)
-        ours = int(self.feature['borrows']['stamp']['images'], 16)
-        self.assertEqual(strips[0], (ours, ours + 1))           # the dial strip of the date stamp
-        self.assertEqual(strips[-1], (0x10DE, 0x10E1))
+            self.build_grid(fx, page, codes, **kw)
+            return self.lent(fx)
+        with_items = list(PAGE2_DEFAULTS)
+        with_items[5], with_items[6], with_items[7] = 0x53, 0x50, 0x51
+        lent = build(1, with_items)
+        self.assertEqual(sorted(lent), ['aspect', 'grain', 'stamp'])
+        visible = set(with_items)
+        self.assertEqual(len({rec[0] for rec in lent.values()}), 3)          # distinct carriers
+        self.assertFalse({rec[0] for rec in lent.values()} & visible)        # none shown as itself
+        items = self.items()
+        for key, rec in lent.items():
+            b = borrows[key]
+            copy = self.state(fx) + ip.EXT_DESCS + 48 * b['ext_idx']
+            self.assertEqual(struct.unpack('<I', u.mem_read(rec[3], 4))[0], copy, key)
+            words = struct.unpack('<8I', u.mem_read(copy, 32))
+            self.assertEqual(words[:3], (rec[2], int(b['vkey'], 16), int(b['vkey'], 16)), key)
+            self.assertEqual(words[7], 0, key)                                # no +0x1C value callback
+            self.assertEqual(struct.unpack('<3I', u.mem_read(rec[5], 12))[1:], (3, items[key]['slot']), key)
+            for w, _, _ in (struct.unpack('<3I', u.mem_read(rec[7] + 12 * k, 12)) for k in range(rec[8])):
+                self.assertEqual(struct.unpack('<2I', u.mem_read(w, 8))[0], int(b['cell_images'], 16), key)
+        self.assertEqual(struct.unpack('<3I', u.mem_read(lent['aspect'][5], 12))[1], 3)
+        build(1, with_items, language=3)                                     # English: the ASCII kind
+        self.assertEqual(struct.unpack('<3I', u.mem_read(lent['aspect'][5], 12))[1], 2)
+        self.assertEqual(build(0, with_items), {})                           # page 1 has none of ours
+        self.assertEqual(snapshot(), stock)                                  # everything given back
+        build(1, with_items)
+        self.assertEqual(build(1, PAGE2_DEFAULTS), {})
+        self.assertEqual(snapshot(), stock)
+        # A real carrier item on the grid: that carrier is not lent.
+        both = list(with_items)
+        both[8] = 0x0C
+        self.assertNotIn(0x0C, {rec[0] for rec in build(1, both).values()})
+        # Only the first cell of the photo grid decides.
+        build(1, with_items)
+        self.assertEqual(sorted(build(0, with_items, cell_index=3)), ['aspect', 'grain', 'stamp'])
+        self.assertEqual(sorted(build(0, with_items, descriptor=0x1074A188 + 48)), ['aspect', 'grain', 'stamp'])
+        self.assertEqual(build(0, with_items), {})
 
     def test_cell_routine_runs_with_the_lent_descriptor(self):
         # 0x1042C55C(kind) runs for every grid cell and calls the descriptor's +0x1C callback
-        # when there is one; with the lent copy it must behave exactly as with the stock one.
-        results = []
-        for lent in (False, True):
-            fx = self.fixture({}, {ip.STAMP_KIND_KEY: 1, ip.VKEY_STAMP: 1})   # same value either way
-            slot = ip.SUB_DESCRIPTORS + ip.STAMP_KIND * 4
-            if lent:
-                fx.u.mem_write(slot, struct.pack('<I', int(self.feature['borrows']['stamp']['descriptor'], 16)))
-            results.append(fx.call(0x1042C55C, (ip.STAMP_KIND,)))
-        self.assertEqual(results[0], results[1])
+        # when there is one; the lent copy has none, so a lent cell reads our virtual key
+        # (the fixture models the settings store below the virtual-key hook).
+        codes = list(PAGE2_DEFAULTS)
+        codes[0] = 0x53
+        for on in range(ip.STAMP_FORMATS):
+            fx = self.fixture({}, {ip.VKEY_STAMP: on})
+            self.build_grid(fx, 1, codes)
+            kind = self.lent(fx)['stamp'][2]
+            self.assertEqual(fx.call(0x1042C55C, (kind,)), on)
 
     def test_aspect_cell_value_follows_the_profile(self):
         # 0x1042C55C(kind) gives each grid cell its value; with the lent aspect descriptor it
         # must be the selected profile (exposure delay's own callback would answer 0x1A2E).
+        codes = list(PAGE2_DEFAULTS)
+        codes[0] = 0x50
         for profile in range(7):
             fx = self.fixture({}, {ip.VKEY_ASPECT: profile, 0x1A2E: 3})
-            fx.u.mem_write(ip.SUB_DESCRIPTORS + 0x34 * 4, struct.pack('<I', int(self.aspect()['descriptor'], 16)))
-            self.assertEqual(fx.call(0x1042C55C, (0x34,)), profile)
+            self.build_grid(fx, 1, codes)
+            self.assertEqual(fx.call(0x1042C55C, (self.lent(fx)['aspect'][2],)), profile)
 
     def test_virtual_key_is_the_date_stamp(self):
         files = {}
@@ -604,23 +659,66 @@ class PageTest(unittest.TestCase):
         get = lambda: fx.call(ip.SETTING_GET[0], (ip.VKEY_STAMP,))
         put = lambda value: fx.call(ip.SETTING_SET[0], (ip.VKEY_STAMP, value))
         self.assertEqual(get(), 0)                         # date stamp OFF by default
-        self.assertEqual(put(1), 1)
-        self.assertEqual((fx.word(stamp), get()), (1, 1))   # first ON: Y M D
+        for fmt in (1, 4, 5, 0):                           # the format itself, as the date stamp page
+            self.assertEqual(put(fmt), 1)
+            self.assertEqual((fx.word(stamp), get()), (fmt, fmt))
         self.assertIn(CFG_CAMERA_PATH, files)
         self.assertIn(0x31544457, unpack_config(files[CFG_CAMERA_PATH]))
-        fx.set(stamp, 4)                                    # the user picked D M Y in the menu
-        self.assertEqual(put(0), 1)
-        self.assertEqual((fx.word(stamp), get()), (0, 0))
-        self.assertEqual(put(1), 1)
-        self.assertEqual(fx.word(stamp), 4)                 # the remembered format comes back
-        self.assertEqual(put(1), 1)
-        self.assertEqual(fx.word(stamp), 4)                 # ON while on: unchanged
+        self.assertEqual(put(ip.STAMP_FORMATS), 1)         # beyond the formats: refused
+        self.assertEqual(fx.word(stamp), 0)
+        fx.set(stamp, 3)                                   # chosen in the menu page
+        self.assertEqual(get(), 3)
         # Any other key still goes to the stock read (its validity check, then the store).
         fx.log = []
         u.hook_add(UC_HOOK_CODE, lambda uc, a, s, d: (fx.log.append(('check', u.reg_read(UC_ARM_REG_R0))), fx.ret(0)),
                    begin=ip.SETTING_GET_CHECK, end=ip.SETTING_GET_CHECK)
         fx.call(ip.SETTING_GET[0], (0x529,))
         self.assertEqual(fx.log, [('check', 0x529)])
+    def test_grid_build_writes_the_labels(self):
+        # The grid title of our cells reads our text slots. A photo grid build writes them
+        # itself: right after power-on on page 1 (no flip, no f1 yet) and in the current language.
+        slots = [i['slot'] for i in self.items().values()]
+        for language in (3, 26, 27):
+            fx = self.fixture({}, {0x1400: language})
+            overrides = [0] * 12
+            overrides[2] = 0x53
+            fx.texts = []
+            self.build_grid(fx, 0, overrides=overrides)
+            self.assertEqual(fx.texts[:len(slots)], slots, language)
+            self.assertIn('stamp', self.lent(fx))
+
+    def test_stamp_double_row_strip(self):
+        # OK on the date stamp cell opens our own double-row State-2 strip (no lent stock
+        # sub-page): the bottom row is the format (rear dial), the top row the style, 4 colors
+        # then the same 4 with glow (front dial), dimmed while the stamp is OFF. Both apply at
+        # once and are saved when the strip closes (STRIP_DIRTY bit 4).
+        self.assertIn('stamp', self.feature['double_row_strips'])
+        fx = self.fixture({}, {})
+        u = fx.u
+        fns = {k: int(v, 16) & ~1 for k, v in self.feature['functions'].items()}
+        stamp = self.report['features']['date_stamp_control']
+        code = int(self.items()['stamp']['code'], 16)
+        u.hook_add(UC_HOOK_CODE, lambda uc, a, s, d: (fx.log.append(('dim',)), fx.ret(0)),
+                   begin=ip.STRIP_REFRESH_DIM, end=ip.STRIP_REFRESH_DIM)
+        fx.map(ip.STRIP_TOP, 20 * ip.STAMP_FORMATS)
+        state = self.offset
+        fx.set(state + ip.STRIP_EXT, code)
+        top_dimmed = lambda: fx.call(fns['imenu_strip_cb4'])
+        self.assertEqual(top_dimmed(), 1)                                   # OFF: the style row is dim
+        fx.call(fns['imenu_strip_cb0'], (4,))                                  # D M Y
+        self.assertEqual((fx.word(stamp['state_offset']), fx.log), (4, [('dim',)]))
+        self.assertEqual(top_dimmed(), 0)
+        fx.call(fns['imenu_strip_cb0'], (ip.STAMP_FORMATS,))                   # beyond: refused
+        self.assertEqual(fx.word(stamp['state_offset']), 4)
+        for style in (2, 2 | stamp['glow_flag'], 0):
+            fx.call(fns['imenu_strip_cb1'], (0, style))
+            self.assertEqual(fx.word(stamp['color_offset']), style)
+            self.assertEqual([struct.unpack('<I', u.mem_read(ip.STRIP_TOP + 20 * k + 8, 4))[0]
+                              for k in range(ip.STAMP_FORMATS)], [style] * ip.STAMP_FORMATS)
+        fx.call(fns['imenu_strip_cb1'], (0, ip.STAMP_STYLES))                 # beyond: refused
+        self.assertEqual(fx.word(stamp['color_offset']), 0)
+        self.assertEqual(fx.word(state + ip.STRIP_DIRTY) & 16, 16)
+
     # --- photo aspect ---------------------------------------------------------------
 
     def aspect(self):
@@ -630,25 +728,10 @@ class PageTest(unittest.TestCase):
         fx = self.fixture({}, {})
         u = fx.u
         a = self.aspect()
-        slot = ip.SUB_DESCRIPTORS + 0x34 * 4
-        stock_descriptor = struct.unpack('<I', u.mem_read(slot, 4))[0]
-        title = int(a['title_entry'], 16)
         codes = list(PAGE2_DEFAULTS)
         codes[0] = 0x50
-
-        def build(page, codes):
-            self.set_page(fx, page)
-            u.mem_write(self.state(fx) + ip.CODES, bytes(codes))
-            u.reg_write(UC_ARM_REG_R4, DESCRIPTOR_PHOTO)
-            u.reg_write(UC_ARM_REG_R5, 0)
-            fx.block(ip.BUILD[0], ip.BUILD[0] + 10)
-            return (struct.unpack('<I', u.mem_read(slot, 4))[0], struct.unpack('<3I', u.mem_read(title, 12)),
-                    fx.word(self.offset + ip.LENT) & a['bit'])
-        self.assertEqual(build(1, codes), (int(a['descriptor'], 16), (0x22, 2, self.items()['aspect']['slot']), a['bit']))   # English: ASCII slot
-        both = list(codes)
-        both[1] = 0x0C                                      # a real exposure delay mode cell
-        self.assertEqual(build(1, both), (stock_descriptor, (0x22, 1, 522), 0))
-        self.assertEqual(build(0, codes), (stock_descriptor, (0x22, 1, 522), 0))
+        self.build_grid(fx, 1, codes)
+        record = self.lent(fx)['aspect']
 
         # The draw loop: our table for the carrier's cells while lent, else the stock one.
         widget, frame = 0x50008000, 0x50009000
@@ -662,73 +745,45 @@ class PageTest(unittest.TestCase):
             fx.block(ip.DRAW[0], ip.DRAW[0] + 10)
             self.assertEqual(u.reg_read(UC_ARM_REG_R1), 0x5000A000)   # the replayed loads
             return struct.unpack('<2I', u.mem_read(widget + 4, 8))
-        build(1, codes)
-        self.assertEqual(draw(0x22), (int(a['cell_images'], 16), 7))
+        self.assertEqual(draw(record[1]), (int(a['cell_images'], 16), 7))
         self.assertEqual(draw(0x21), (0x1111, 6))
-        build(0, codes)
-        self.assertEqual(draw(0x22), (0x1111, 6))
+        self.build_grid(fx, 0, codes)
+        self.assertEqual(draw(record[1]), (0x1111, 6))
         from test_fn_zebra import Image
         im = Image(self.image)
-        options = im.words(int(a['descriptor'], 16) + 12, 1)[0]
-        self.assertEqual(im.words(options, 4)[1:], (7, 0x34, ip.VKEY_ASPECT))      # the dial reaches all seven
-        self.assertEqual(im.words(im.words(options, 1)[0], 14), tuple(v for k in range(7) for v in (k, k)))
         table = int(a['cell_images'], 16)
         self.assertEqual([im.words(table + 20 * k, 3) for k in range(7)],
                          [(k, 0, int(a['images'], 16) + k) for k in range(7)])
 
-    def test_aspect_ok_cycles_the_profiles(self):
+    def test_aspect_value_through_the_virtual_key(self):
+        # OK on the cell opens the native State-2 strip (test_ok_on_our_cells); the strip reads
+        # and writes the profile through the virtual key.
         files, properties = {}, {0x501: 0, 0x188C: 0}
         fx = self.fixture(files, properties)
-        u = fx.u
-        aspect_state = self.report['features']['aspect_profiles']['functions']
-        codes = list(PAGE2_DEFAULTS)
-        codes[3] = 0x50
-        u.mem_write(self.state(fx) + ip.CODES, bytes(codes))
-        self.set_page(fx, 1)
-        u.mem_write(ip.IMENU + 1, b'\0')
-        u.hook_add(UC_HOOK_CODE, lambda uc, a, s, d: (fx.log.append(('stock',)), u.reg_write(UC_ARM_REG_R0, 0x77),
-                                                      u.reg_write(UC_ARM_REG_PC, ip.OK[0] + 0x136 | 1)),
-                   begin=ip.OK[0] + 10, end=ip.OK[0] + 10)
         get = lambda: fx.call(ip.SETTING_GET[0], (ip.VKEY_ASPECT,))
-        seen = []
-        for _ in range(8):
-            fx.cursor, fx.log = 3, []
-            properties[ip.CURSOR_KEY] = 9
-            self.assertEqual(fx.call(ip.OK[0]), 0)
-            self.assertEqual(fx.log, [('rebuild', 0)])
-            self.assertEqual(properties[ip.CURSOR_KEY], 3)      # the rebuilt grid keeps this cell
-            seen.append((get(), properties[0x501]))
-        self.assertEqual(seen, [(1, 2), (2, 2), (3, 2), (4, 2), (5, 2), (6, 2), (0, 0), (1, 2)])
+        for previous, profile in zip((0, 3, 6, 0), (3, 6, 0, 1)):
+            fx.log = []
+            self.assertEqual(fx.call(ip.SETTING_SET[0], (ip.VKEY_ASPECT, profile)), 1)
+            self.assertEqual(get(), profile)
+            # Native live view: one custom area to another goes through the stock area and waits once.
+            self.assertEqual(fx.log.count(('sleep', 50)), int(bool(previous and profile)), (previous, profile))
         self.assertIn(CFG_CAMERA_PATH, files)
         self.assertIn(0x32414C57, unpack_config(files[CFG_CAMERA_PATH]))
-        # Another cell: the stock handler.
-        fx.cursor, fx.log = 4, []
-        self.assertEqual(fx.call(ip.OK[0]), 0x77)
-        self.assertEqual(fx.log, [('stock',)])
-        # Movie mode: refused, the key is still taken and nothing redraws.
-        properties[0x188C] = 1
-        fx.cursor, fx.log = 3, []
-        self.assertEqual(fx.call(ip.OK[0]), 0)
-        self.assertEqual((fx.log, get()), ([], 1))
 
-    def test_aspect_dials_step_both_ways(self):
+    def test_dials_on_the_grid_are_stock(self):
+        # The dials step our items only inside the State-2 strip (imenu_strip_dial_step,
+        # test_imenu_lut_name_and_freezes); on the grid every cell gets the stock dial handler.
         files, properties = {}, {0x501: 0, 0x188C: 0}
         fx = self.fixture(files, properties)
         u = fx.u
         codes = list(PAGE2_DEFAULTS)
         codes[3] = 0x50
         u.mem_write(self.state(fx) + ip.CODES, bytes(codes))
-        self.set_page(fx, 1)
         u.mem_write(ip.IMENU + 1, b'\0')
         u.hook_add(UC_HOOK_CODE, lambda uc, a, s, d: (fx.log.append(('allowed',)), fx.ret(0)),
                    begin=ip.DIAL_ALLOWED, end=ip.DIAL_ALLOWED)
         get = lambda: fx.call(ip.SETTING_GET[0], (ip.VKEY_ASPECT,))
-        for (site, _, delta), expected in zip(ip.DIALS, (6, 0, 1, 0)):
-            fx.cursor, fx.log = 3, []
-            self.assertEqual(fx.call(site), 0)
-            self.assertEqual((fx.log, get()), ([('rebuild', 0)], expected), hex(site))
-        # Another cell, or page 1: the stock dial handler (its check, here refusing).
-        for page, cell in ((1, 4), (0, 3)):
+        for page, cell in ((1, 3), (1, 4), (0, 3)):
             self.set_page(fx, page)
             for site, _, _ in ip.DIALS:
                 fx.cursor, fx.log = cell, []
@@ -736,25 +791,18 @@ class PageTest(unittest.TestCase):
                 self.assertEqual((fx.log, get()), ([('allowed',)], 0), (hex(site), page, cell))
     # --- film grain -----------------------------------------------------------------
 
-    def test_grain_ok_and_dials_switch_the_style(self):
+    def test_grain_style_through_the_virtual_key(self):
         files = {}
         fx = self.fixture(files, {})
-        u = fx.u
         grain = self.report['features']['film_grain_control']
-        codes = list(PAGE2_DEFAULTS)
-        codes[5] = 0x51
-        u.mem_write(self.state(fx) + ip.CODES, bytes(codes))
-        self.set_page(fx, 1)
-        u.mem_write(ip.IMENU + 1, b'\0')
         fx.set(grain['strength_offset'], 4)                              # strength code 4 (strength 1)
-        get = lambda: fx.call(ip.SETTING_GET[0], (int(self.feature['borrows']['grain']['vkey'], 16),))
+        vkey = int(self.feature['borrows']['grain']['vkey'], 16)
+        get = lambda: fx.call(ip.SETTING_GET[0], (vkey,))
         styles = []
-        for site in [ip.OK[0]] * 3 + [ip.DIALS[0][0], ip.DIALS[1][0]]:     # OK x3, dial back, dial forward
-            fx.cursor, fx.log = 5, []
-            self.assertEqual(fx.call(site), 0)
-            self.assertEqual(fx.log, [('rebuild', 0)])
+        for style in (1, 2, 0, 3):                                       # 3: beyond, refused
+            self.assertEqual(fx.call(ip.SETTING_SET[0], (vkey, style)), 1)
             styles.append((fx.word(grain['state_offset']), get()))
-        self.assertEqual(styles, [(1, 1), (2, 2), (0, 0), (2, 2), (0, 0)])
+        self.assertEqual(styles, [(1, 1), (2, 2), (0, 0), (0, 0)])
         self.assertEqual(fx.word(grain['strength_offset']), 4)          # the strength is not touched
         self.assertIn(CFG_CAMERA_PATH, files)
         self.assertIn(0x31464C57, unpack_config(files[CFG_CAMERA_PATH]))
@@ -782,46 +830,17 @@ class LutTest(unittest.TestCase):
     fixture, state, page, set_page, codes = (PageTest.fixture, PageTest.state, PageTest.page,
                                              PageTest.set_page, PageTest.codes)
 
-    def test_lut_ok_and_dials_step_the_slot(self):
+    def test_lut_slot_through_the_virtual_key(self):
+        # OK on the LUT cell opens the native double-row State-2 strip (badbc8d); the strip
+        # reads and writes the slot through the virtual key.
         files = {}
         fx = self.fixture(files, {})
-        u = fx.u
         lut = self.report['features']['photo_lut_control']
-        core = struct.unpack('<I', u.mem_read(int(lut['core_cell'], 16) & ~1, 4))[0]
-        calls = []
-        # The instant MIPU preview apply (+16) of the LUT core: recorded, not run.
-        u.hook_add(UC_HOOK_CODE, lambda uc, a, s, d: (calls.append('preview'), fx.ret(1)),
-                   begin=core + 16, end=core + 16)
-        # The core's next LUT on the card (+24): modelled as every slot present.
-        u.hook_add(UC_HOOK_CODE, lambda uc, a, s, d: fx.ret((u.reg_read(UC_ARM_REG_R0) + (
-            1 if u.reg_read(UC_ARM_REG_R1) < 0x80000000 else -1)) % ip.LUT_SLOTS), begin=core + 24, end=core + 24)
-        u.hook_add(UC_HOOK_CODE, lambda uc, a, s, d: (calls.append(('refresh', u.reg_read(UC_ARM_REG_R0),
-                                                                   u.reg_read(UC_ARM_REG_R1))), fx.ret(1)),
-                   begin=ip.LV_REFRESH, end=ip.LV_REFRESH)
-        u.hook_add(UC_HOOK_CODE, lambda uc, a, s, d: (calls.append(('commit', u.reg_read(UC_ARM_REG_R0))), fx.ret(0)),
-                   begin=ip.LV_COMMIT, end=ip.LV_COMMIT)
-        codes = list(PAGE2_DEFAULTS)
-        codes[7] = 0x52
-        u.mem_write(self.state(fx) + ip.CODES, bytes(codes))
-        self.set_page(fx, 1)
-        u.mem_write(ip.IMENU + 1, b'\0')
         vkey = int(self.feature['borrows']['plut']['vkey'], 16)
-        seen = []
-        # OK x17 (1..16 -> 0), dial back (0 -> 16), dial forward (16 -> 0)
-        steps = [ip.OK[0]] * ip.LUT_SLOTS + [ip.DIALS[3][0], ip.DIALS[2][0]]
-        for site in steps:
-            fx.cursor, fx.log = 7, []
-            self.assertEqual(fx.call(site), 0)
-            self.assertEqual(fx.log, [('rebuild', 0)])
-            seen.append((fx.word(lut['state_offset']), fx.call(ip.SETTING_GET[0], (vkey,))))
-        expected = [(i, i) for i in range(1, ip.LUT_SLOTS)] + [(0, 0), (ip.LUT_SLOTS - 1, ip.LUT_SLOTS - 1), (0, 0)]
-        self.assertEqual(seen, expected)
-        self.assertEqual(calls, ['preview'] * len(steps))
-        self.assertIn(CFG_CAMERA_PATH, files)
-        self.assertIn(0x314C5057, unpack_config(files[CFG_CAMERA_PATH]))
+        self.assertEqual(fx.call(ip.SETTING_GET[0], (vkey,)), fx.word(lut['state_offset']))
         self.assertEqual(list(self.feature['borrows']), ['plut'])
-        self.assertFalse(self.feature['lut_picker'])              # no overlay hook in this build
-
+        self.assertFalse(self.feature['lut_picker'])
+        self.assertIn('plut', self.feature['double_row_strips'])
 
 @unittest.skipUnless(UC_HOOK_CODE and SOURCE.exists(), 'needs unicorn and Z_30_0120.bin')
 class PickerTest(unittest.TestCase):
@@ -873,6 +892,7 @@ class PickerTest(unittest.TestCase):
         fx.lut = lut
         return fx, files
 
+    @unittest.skip('LUT picker superseded by the native double-row State-2 strip (badbc8d): lut_picker is always False')
     def test_ok_opens_and_closes_the_picker(self):
         fx, _ = self.picker_fixture()
         self.assertTrue(self.feature['lut_picker'])
@@ -885,6 +905,7 @@ class PickerTest(unittest.TestCase):
         self.assertEqual((fx.ev, fx.log), ([('picker', -1)], [('rebuild', 0)]))
         self.assertEqual(fx.word(fx.lut['state_offset']), 5)        # OK never changes the LUT
 
+    @unittest.skip('LUT picker superseded by the native double-row State-2 strip (badbc8d): lut_picker is always False')
     def test_left_right_choose_with_the_picker(self):
         fx, files = self.picker_fixture()
         fx.cursor = 3
@@ -918,6 +939,7 @@ class PickerTest(unittest.TestCase):
                 self.assertEqual((fx.call(site), fx.log, fx.cursor), (stock.call(site), stock.log, stock.cursor))
                 self.assertEqual(fx.ev, [])
 
+    @unittest.skip('LUT picker superseded by the native double-row State-2 strip (badbc8d): lut_picker is always False')
     def test_picker_closes_on_other_keys(self):
         fx, _ = self.picker_fixture()
         fx.cursor = 3
@@ -942,6 +964,7 @@ class PickerTest(unittest.TestCase):
         from z30_extensions.features.photo.photo_lut import VG_IMAGE, VG_RECT, VG_GETI, VG_SETI
         fx.map(ip.VIEW_KIND, 4)
         fx.map(ip.TARGET, 4)
+        u.mem_write(ip.UI_SERVICE_PHASE, b'\1')                # the UI service is up (e83b416)
         drawn = []
 
         def copy():
@@ -973,6 +996,9 @@ class PickerTest(unittest.TestCase):
         self.assertEqual((two[0], two[2:]), ('image', box))
         self.assertNotEqual(one[1], two[1])                    # "1/2" and "2/2"
         self.assertEqual(frame(target=1), [])                  # another layer: nothing
+        u.mem_write(ip.UI_SERVICE_PHASE, b'\0')
+        self.assertEqual(frame(), [])                          # before the UI service: nothing
+        u.mem_write(ip.UI_SERVICE_PHASE, b'\1')
         self.assertEqual(frame(view=0), [rect])
         self.assertEqual(frame(view=0), [])                    # cleared once
         frame()

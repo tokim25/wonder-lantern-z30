@@ -229,11 +229,11 @@ class AutoArmBuildRulesTest(unittest.TestCase):
 
     @unittest.skipUnless(SOURCE.is_file(), 'stock firmware not present')
     def test_full_without_auto_arm_is_unchanged(self):
-        """The integration branch adds nothing to full: same bytes as upstream main d693655."""
+        """The integration branch adds nothing to full: same bytes as upstream v0.8.1."""
         from z30_extensions.container import extract_eg
         from z30_extensions.build import build
         out, _ = build(extract_eg(SOURCE.read_bytes()), 'full')
-        self.assertEqual(hashlib.sha256(out).hexdigest()[:12], '296dcefc283c')
+        self.assertEqual(hashlib.sha256(out).hexdigest()[:12], '9b7f8287678a')
 
 
 if __name__ == '__main__':

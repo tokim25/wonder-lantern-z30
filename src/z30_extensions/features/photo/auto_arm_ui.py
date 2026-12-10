@@ -14,7 +14,7 @@ from ...assembly import constant as c, invoke as n, assemble
 from ..menu.ui import list_top
 from ..menu.slots import AARM_BLOCKS as BLOCKS
 
-PAGE_INDEX = 986   # 978..984 upstream feature pages (981 level type), 985 effects category
+PAGE_INDEX = 986   # 978..984 feature pages, 985 effects; 986/987 are also the card Mods pages (mods_ui), so auto-arm refuses mods (framework.add)
 OFF, ON = range(2)
 LABELS = ('OFF', 'ON')
 ROWS = len(LABELS)

@@ -17,19 +17,19 @@ import itertools
 import struct
 from ...assembly import assemble, constant, invoke, jump
 from .layout import *
-from .slots import BLOCKS
+from .slots import BLOCKS, check_refresh, shared
 
 # The root page lists these categories in order (docs/menu-layout.md). A category
 # whose build has one member puts that member straight on the root; an empty one
 # is left out; a root that would hold a single category lists its members instead.
 # A None title marks a member that is always a root row (the sound's own group page).
 CATEGORIES = (('photo', 'Photo', ('aspect', 'zebra', 'nef', 'isodbl')),
-              ('effects', 'Image effects', ('plut', 'soft', 'skin', 'grain', 'stamp')),
-              ('focus', 'Focus & display', ('trk3d', 'afcol', 'aftrk', 'aarm', 'flock', 'level', 'portrait')),
+              ('effects', 'Image effects', ('plut', 'plutst', 'soft', 'skin', 'grain', 'stamp')),
+              ('focus', 'Focus & display', ('trk3d', 'afcol', 'aftrk', 'aarm', 'flock', 'level', 'cdisp', 'portrait')),
               ('video', 'Video', ('bitrate', 'gyro')),
               ('sound', None, ('sound',)),
               ('net', None, ('netpr',)),     # v96: network priority, always a root row
-              ('lab', 'Experimental', ('modules',)))
+              ('lab', 'Experimental', ('modules', 'mods')))
 # Each category page keeps one page number and one title slot whatever the build holds.
 CATEGORY_PAGES = dict(photo=970, focus=971, video=972, lab=973, effects=985)
 CATEGORY_TITLE_SLOTS = dict(
@@ -51,8 +51,11 @@ STATUS_SLOTS = tuple(base + i for name in ('status', 'status2', 'status3')
                      for base, size in [BLOCKS[name]] for i in range(size))
 STATUS_TITLE_SLOT, STATUS_ROOT_VALUE_SLOT = STATUS_SLOTS[:2]
 # Original 4 rows keep their dedicated low slots; the 3 info rows (host, copyright, project)
-# borrow 6 high slots from flock (rewritten whenever Status opens, so no conflict).
-_STATUS_SHARED = tuple(range(BLOCKS['flock'][0] + 3, BLOCKS['flock'][0] + 9))
+# take 6 slots of the shared pool choice6 (Focus limit / skin softening labels). Pool slots
+# are written only while their page draws: STATUS_SHARED_ROWS are written by status_info,
+# which the Status page's draw (render) and its root row run, never by the global refresh.
+STATUS_SHARED_ROWS = ('host', 'copyright', 'project')
+_STATUS_SHARED = shared('choice6', 'status')[1:7]
 STATUS_LABEL_SLOTS = {
     'card': STATUS_SLOTS[2], 'version': STATUS_SLOTS[3],
     'features': STATUS_SLOTS[4], 'settings': STATUS_SLOTS[5],
@@ -94,8 +97,8 @@ def root_layout(present):
 SLOT_ORDER = ('get', 'cas', 'validate', 'convert', 'load', 'start', 'stop', 'trigger', 'complete', 'open',
               'config', 'data', 'shot', 'ensure', 'labels', 'render', 'action', 'row', 'getter', 'route',
               'setup_init', 'show_error', 'save_settings', 'restore_settings', 'settings_close',
-              'dismiss_error', 'page_return', 'touch_page')
-TEXT_ORDER = ('entry', 'title', 'files', 'switch', 'enable', 'file', 'preview', 'reload', 'off', 'on', 'none',
+              'dismiss_error', 'page_return', 'touch_page', 'rescale')
+TEXT_ORDER = ('entry', 'title', 'volume', 'enable', 'file', 'preview', 'reload', 'off', 'on', 'none',
               'root', 'one', 'two', 'three', 'four', 'empty', 'current', 'missing', 'read', 'invalid', 'close',
               'busy', 'queue', 'audio', 'ok', 'save')
 FRAMEWORK_TEXTS = dict(entry='Extensions', title='Extensions', empty='', current='*', ok='OK',
@@ -138,10 +141,12 @@ def seed_record(plan, menu_object, callback, name):
         plan.edit(record, struct.pack('<I', callback | 1), name)
 
 
-def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=False, zebra=False, stamp=False, grain=False, plut=False, soft=False, skin=False, portrait=False, nef=False, gyro=False, trk3d=False, afcol=False, aftrk=False, aarm=False, flock=False, netpr=False, level=False, isodbl=False, fnkey=False, imenu=False, wireless=False, aspect_trace=False, aspect_border=False, aspect_border_diagnostic=False, aspect_border_lease=False, aspect_mask=False, aspect_mask_trial=False, precapture_probe=False, cmos_dump=False, cmos_trace=False, cmos_spi=False, cmos_window=False, lut_sd=False, lut_cube_text=None, lut_size=17,
+def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=False, aspect=False, zebra=False, stamp=False, grain=False, plut=False, soft=False, skin=False, portrait=False, nef=False, gyro=False, trk3d=False, afcol=False, aftrk=False, aarm=False, flock=False, netpr=False, level=False, cdisp=False, isodbl=False, fnkey=False, imenu=False, wireless=False, aspect_trace=False, aspect_border=False, aspect_border_diagnostic=False, aspect_border_lease=False, aspect_mask=False, aspect_mask_trial=False, aspect_native_lv=False, precapture_probe=False, cmos_dump=False, cmos_trace=False, cmos_spi=False, cmos_window=False, lut_sd=False, lut_cube_text=None, lut_size=17,
         build_tag='dev', resident_id=None, feature_count=None):
-    if aarm and modules:
-        raise ValueError('The tracking box borrows the module host text slots: no module_host with auto-arm')
+    if aarm and (modules or mods):
+        raise ValueError('The tracking box borrows the module host text slots: no module_host or Mods page with auto-arm')
+    if cdisp and level:
+        raise ValueError('Custom DISP replaces the standalone Level type page: choose one')
     if lut_sd and (wireless or bitrate or precapture_probe):
         raise ValueError('SD LUT research menu requires the independent experimental page slot')
     if precapture_probe and (wireless or bitrate):
@@ -153,9 +158,11 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         raise ValueError('CMOS data dump needs the independent experimental page slot')
     if wireless and bitrate:
         raise ValueError('Wireless research menu and bitrate menu currently share one owned page slot')
+    if mods and modules:
+        raise ValueError('The card Mods page and the research SD module host share one text slot block')
     bitrate = bitrate or wireless or precapture_probe or lut_sd or cmos_dump
     # A menu tab is always grouped, so its root has the status page even without feature pages.
-    grouped = bool(menu_tab or modules or bitrate or aspect or zebra or fnkey or imenu or stamp or grain or plut or soft or skin or portrait or nef or gyro or trk3d or afcol or aftrk or aarm or flock or netpr or level or isodbl)
+    grouped = bool(menu_tab or modules or mods or bitrate or aspect or zebra or fnkey or imenu or stamp or grain or plut or soft or skin or portrait or nef or gyro or trk3d or afcol or aftrk or aarm or flock or netpr or level or cdisp or isodbl)
     if not (sound or grouped):
         raise ValueError('The extension menu needs the shutter sound or at least one feature page')
     if sound:
@@ -170,7 +177,7 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
     # remains absent from the flash layout; only its unused RAM pointer anchors
     # this allocation after opening the menu. No Camera Status page is registered.
     anchor_table = im.words(0xC1832D50 + 16, 1)[0]
-    sizes = {'get': 128, 'cas': 96, 'open': 192, 'ensure': 512, 'labels': 1024, 'render': 512,
+    sizes = {'get': 128, 'cas': 96, 'open': 192, 'ensure': 512, 'labels': 1024, 'render': 576,
              'action': 768, 'row': 256, 'getter': 256, 'route': 320, 'setup_init': 128}
     sizes.update(ensure=768, action=1024, getter=384, show_error=192)
     sizes['dismiss_error'] = 96
@@ -207,9 +214,18 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
                      route=sizes['route'] + 64, action=sizes['action'] + 128)
     if imenu:
         sizes.update(ensure=sizes['ensure'] + 32)
+    if mods:
+        # Two pages (the list and a mod's page).
+        sizes.update(ensure=sizes['ensure'] + 256, getter=sizes['getter'] + 128,
+                     route=sizes['route'] + 128, action=sizes['action'] + 256)
+    if cdisp:
+        # Two pages (Custom DISP root and the shared DISP 0..3 options subpage).
+        sizes.update(ensure=sizes['ensure'] + 256, getter=sizes['getter'] + 128,
+                     route=sizes['route'] + 128, action=sizes['action'] + 256,
+                     render=sizes['render'] + 64)
     # Research builds keep their single-purpose page inside the custom menu only.
-    present = {key for key, on in dict(modules=modules, bitrate=bitrate, aspect=aspect, zebra=zebra, fnkey=fnkey, stamp=stamp, grain=grain, plut=plut, soft=soft, skin=skin,
-               portrait=portrait, nef=nef, gyro=gyro, trk3d=trk3d, afcol=afcol, aftrk=aftrk, aarm=aarm, flock=flock, netpr=netpr, level=level, isodbl=isodbl, sound=sound and grouped).items() if on}
+    present = {key for key, on in dict(modules=modules, mods=mods, bitrate=bitrate, aspect=aspect, zebra=zebra, fnkey=fnkey, stamp=stamp, grain=grain, plut=plut, plutst=plut, soft=soft, skin=skin,
+               portrait=portrait, nef=nef, gyro=gyro, trk3d=trk3d, afcol=afcol, aftrk=aftrk, aarm=aarm, flock=flock, netpr=netpr, level=level, cdisp=cdisp, isodbl=isodbl, sound=sound and grouped).items() if on}
     root_keys, categories = root_layout(present) if grouped else ([], [])
     card = bool(getattr(plan, 'card', False))
     status = None
@@ -222,7 +238,8 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         root_keys = ['status'] + list(root_keys)
         sizes.update(ensure=sizes['ensure'] + 64, getter=sizes['getter'] + 48, route=sizes['route'] + 32,
                      action=sizes['action'] + 128 + 64 * len(status['members']),
-                     labels=sizes['labels'] + 640, show_error=sizes['show_error'] + 32)
+                     labels=sizes['labels'] + 640, show_error=sizes['show_error'] + 32,
+                     render=sizes['render'] + 32, status_info=192)
     if categories:
         n = len(categories)
         members = sum(len(cat['members']) for cat in categories)
@@ -294,14 +311,24 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
     cfg_lock_offset = cfg_buf_offset + config_store.BUF_BYTES
     allocation_size = cfg_lock_offset + 64
     cfg_paths = config_store.prepare(plan)
-    def register(key, module, rows, prefix=None, restore=(), value_slot=None, prepare=None, **options):
+    def register(key, module, rows, prefix=None, restore=(), value_slot=None, prepare=None, refresh_blocks=(),
+                 **options):
+        """What the page's <prefix>_labels writes in the global refresh: its root label and value,
+        plus every slot of REFRESH_BLOCKS (names in menu/slots.py BLOCKS) when it also rewrites its
+        own title / rows there. These go through check_refresh with the framework's own, so a block
+        in a shared pool or owned by another page fails the build; tests/test_menu_slot_pages.py
+        runs each _labels and checks it writes nothing else."""
         nonlocal allocation_size
         declare(module.PAGE_INDEX)
         page = prepare() if prepare else module.prepare(plan, f, text_resources, allocation_size, **options)
+        value_slot = value_slot or module.CURRENT_SLOT
         page.update(key=key, module=module, rows=rows, index=module.PAGE_INDEX, functions=prefix or key,
                     restore=restore, template=child_templates[module.PAGE_INDEX],
                     fd_offset=page.get('fd_offset', 4), root_slot=module.ROOT_SLOT,
-                    value_slot=value_slot or module.CURRENT_SLOT)
+                    value_slot=value_slot,
+                    refresh_slots=(module.ROOT_SLOT, value_slot) + tuple(
+                        slot for name in refresh_blocks
+                        for slot in range(BLOCKS[name][0], BLOCKS[name][0] + BLOCKS[name][1])))
         allocation_size = page['allocation_size']
         pages.append(page)
         return page
@@ -309,6 +336,13 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         from ..modules import host as mh
         register('modules', mh, 4, prefix='module', value_slot=mh.STATUS_SLOT,
                  prepare=lambda: mh.prepare(plan, f, text_resources))
+    if mods:
+        # Card Core (Phase 4): the MODS.LST list and the page of the chosen mod.
+        from ..card import mods_ui
+        mods_list, mods_detail = mods_ui.prepare(plan, f, text_resources, allocation_size)
+        register('mods', mods_ui.LIST, mods_ui.LIST_ROWS, prepare=lambda: mods_list)
+        register('modsd', mods_ui.DETAIL, mods_ui.DETAIL_ROWS, prepare=lambda: mods_detail)
+        mods_detail['parent_offset'] = mods_list['page_offset']
     if bitrate:
         if lut_sd:
             from ..lut import ui as bu
@@ -327,6 +361,7 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         else:
             from ..video import bitrate_ui as bu
         video = register('bitrate', bu, getattr(bu, 'ROWS', 4 if wireless or lut_sd else 3), restore=('bitrate_restore',),
+                         refresh_blocks=('video',),
                          **(dict(cube_text=lut_cube_text, size=lut_size) if lut_sd else {}))
         video['default'] = video.get('default', 2)
     if grain and aspect:
@@ -336,30 +371,34 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         f['grain_crd'] = plan.alloc(bytes(CRD_HOOK_BYTES))
     if aspect:
         from ..aspect import ui as au
-        register('aspect', au, 7, restore=('aspect_restore', 'aspect_sync'), trace=aspect_trace,
+        register('aspect', au, 7, restore=('aspect_restore', 'aspect_sync'), refresh_blocks=('aspect',), trace=aspect_trace,
                  border=aspect_border, border_diagnostic=aspect_border_diagnostic, border_lease=aspect_border_lease,
-                 mask=aspect_mask, mask_trial=aspect_mask_trial)
+                 mask=aspect_mask, mask_trial=aspect_mask_trial, native_lv=aspect_native_lv)
     if zebra:
         from ..photo import zebra_ui as zu
-        register('zebra', zu, 2, restore=('zebra_restore',))
+        register('zebra', zu, 2, restore=('zebra_restore',), refresh_blocks=('zebra',))
     if fnkey:
         # Experimental: which Fn button carries "Highlight display" (photo/fn_zebra.py). The
         # choice lives in the stock f2 lists; this page only holds the state and WL-FNKEY.CFG,
         # so it is in no category and no menu row opens it.
         from ..photo import fn_zebra as fk
-        register('fnkey', fk, fk.ROWS, restore=('fnkey_restore',))
+        register('fnkey', fk, fk.ROWS, restore=('fnkey_restore',), refresh_blocks=('fnkey', 'fnkey2', 'fnkey3'))
     if portrait:
         from ..portrait import menu as pm
-        register('portrait', pm, pm.ROWS, restore=('portrait_restore',))
+        register('portrait', pm, pm.ROWS, restore=('portrait_restore',), refresh_blocks=('portrait',))
     if stamp:
         from ..photo import date_stamp_ui as su
-        register('stamp', su, su.ROWS, restore=('stamp_restore',))
+        register('stamp', su, su.ROWS, restore=('stamp_restore',), refresh_blocks=('stamp',))
     if grain:
         from ..photo import film_grain_ui as gr
-        register('grain', gr, gr.ROWS, restore=('grain_restore',))
+        register('grain', gr, gr.ROWS, restore=('grain_restore',), refresh_blocks=('grain',))
     if plut:
         from ..photo import photo_lut_ui as pl
-        register('plut', pl, pl.ROWS, restore=('plut_restore',))
+        # The list rows are written while the page opens or draws (plut_rows), never in the
+        # global refresh; the strength is its own row and page right under it.
+        register('plut', pl, pl.ROWS, restore=('plut_restore',))['draw'] = 'plut_rows'
+        from ..photo import photo_lut_strength_ui as pst
+        register('plutst', pst, pst.ROWS)
     if soft:
         from ..photo import soft_focus_ui as sf
         register('soft', sf, sf.ROWS, restore=('soft_restore',))
@@ -368,18 +407,18 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         register('skin', sk, sk.ROWS, restore=('skin_restore',))
     if nef:
         from ..nef import ui as nu
-        register('nef', nu, 3, restore=('nef_restore',))
+        register('nef', nu, 3, restore=('nef_restore',), refresh_blocks=('nef',))
     if gyro:
         from ..gyro import ui as gu
-        register('gyro', gu, gu.ROWS, restore=('gyro_restore',))
+        register('gyro', gu, gu.ROWS, restore=('gyro_restore',), refresh_blocks=('gyro',))
     if trk3d:
         # A direct row in the stock photo shooting menu, and a row of the focus category.
         from ..tracking3d import ui as fu
-        register('trk3d', fu, fu.ROWS, restore=('trk3d_restore',))
+        register('trk3d', fu, fu.ROWS, restore=('trk3d_restore',), refresh_blocks=('trk3d',))
     if afcol:
         # Also a direct photo-menu row and a row of the focus category.
         from ..photo import af_frame_colour_ui as au_col
-        register('afcol', au_col, au_col.ROWS, restore=('afcol_restore',))
+        register('afcol', au_col, au_col.ROWS, restore=('afcol_restore',), refresh_blocks=('afcol',))
     if aftrk:
         # AF-C tracking: a direct photo-menu row and a row of the focus category.
         from ..photo import af_tracker_ui as at
@@ -396,6 +435,15 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         # Level type (v98): Stock / Type A, a row of the focus category; focus-lock's payload draws it.
         from ..photo import level_ui as lu
         register('level', lu, lu.ROWS, restore=('level_restore',))
+    if cdisp:
+        # Custom DISP (Z5-style per-DISP customization): root page + shared DISP 0..3 subpage.
+        from ..liveview import custom_disp_ui as cdu
+        cdisp_root, cdisp_detail = cdu.prepare(plan, f, text_resources, allocation_size)
+        register('cdisp', cdu.ROOT, cdu.ROOT_ROWS, restore=('cdisp_restore',),
+                 prepare=lambda: cdisp_root)['draw'] = 'cdisp_page_labels'
+        register('cdispd', cdu.DETAIL, cdu.DETAIL_ROWS,
+                 prepare=lambda: cdisp_detail)['draw'] = 'cdispd_page_labels'
+        cdisp_detail['parent_offset'] = cdisp_root['page_offset']
     if isodbl:
         # ISO double press -> Auto ISO (v100): Enable / Disable, a row of the photo category.
         from ..photo import iso_double_click_ui as idu
@@ -469,6 +517,21 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
                 page['status_row'] = len(status['system']) + status['members'].index(page['key'])
         if modules and 'root_row' in by_key.get('modules', {}):
             plan.features['module_host']['root_row'] = by_key['modules']['root_row']
+    # Per-page slot ownership: what the global refresh writes must not be in a shared pool,
+    # and no slot may be written there by two pages (menu/slots.py check_refresh).
+    refresh = {'framework': [ENTRY_SLOT, TITLE_SLOT, EMPTY_SLOT, CURRENT_SLOT, POPUP_BODY_SLOT, POPUP_OK_SLOT]}
+    if grouped:
+        for key in group['labels']:
+            if group['labels'][key] != EMPTY_SLOT:
+                refresh.setdefault(key, []).append(group['labels'][key])
+            if group['values'][key] != EMPTY_SLOT:
+                refresh.setdefault(key, []).append(group['values'][key])
+        if status:
+            refresh['status'] += [slot for row in status['system'] if row not in STATUS_SHARED_ROWS
+                                  for slot in (STATUS_LABEL_SLOTS[row], STATUS_VALUE_SLOTS[row])]
+    for page in pages:      # what each page's _labels declares it writes (register refresh_slots)
+        refresh.setdefault(page['key'], []).extend(slot for slot in page['refresh_slots'] if slot != EMPTY_SLOT)
+    check_refresh(refresh)
     codes = shutter_sound.code(plan, f, parts, anchor_table) if sound else {}
     codes.update(config_store.code(f, cfg_paths, cfg_buf_offset, cfg_lock_offset))
     from .ui import ui_code
@@ -547,7 +610,13 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         return plan.alloc(struct.pack('<' + 'I' * len(words), *words))
     entry_events = events(f['open'])
     owned_events = events(f['action'])
-    plut_events = events(f['action'], up=f['plut_up'], down=f['plut_down']) if plut else owned_events
+    # Scrolling list pages (as the Photo LUT page): their own up / down at the list ends.
+    scroll_events = {}
+    if plut:
+        scroll_events[pl.PAGE_INDEX] = events(f['action'], up=f['plut_up'], down=f['plut_down'])
+    if mods:
+        scroll_events[mods_ui.LIST_INDEX] = events(f['action'], up=f['mods_up'], down=f['mods_down'])
+        scroll_events[mods_ui.DETAIL_INDEX] = events(f['action'], up=f['modsd_up'], down=f['modsd_down'])
     dispatch_address = plan.alloc(im.read(setup_header[4], 38 * 4) + struct.pack('<I', entry_events))
     if not menu_tab:
         # With the menu tab the extension root is the eighth tab; no setup row.
@@ -603,11 +672,13 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
     if title_record[1] != 1 or title_record[7] != 0xA18 << 16 or im.words(setup_header[2] + 32, 8)[1] != 0:
         raise ValueError('Unexpected stock settings layout')
 
-    if set(ROOT_IDS + FILE_IDS + SWITCH_IDS + (ENTRY_ID, POPUP_ID)) & used:
+    if set(ROOT_IDS + FILE_IDS + SWITCH_IDS + (ENTRY_ID, POPUP_ID, VOLUME_ID)) & used:
         raise ValueError('Custom control identifiers conflict with stock')
     page_report = {}
     page_specs = [(PAGE_INDEX, 4, ROOT_LABEL_SLOT, ENABLED_VALUE_SLOT, TITLE_SLOT, ROOT_IDS)]
     if sound:
+        page_specs[0] = (PAGE_INDEX, shutter_sound.ROWS, ROOT_LABEL_SLOT, ENABLED_VALUE_SLOT, TITLE_SLOT,
+                         shutter_sound.ROW_IDS)
         page_specs += shutter_sound.PAGE_SPECS
     page_specs.append((POPUP_INDEX, 1, POPUP_OK_SLOT, EMPTY_SLOT, TITLE_SLOT, (POPUP_ID,)))
     free_ids = (i for i in range(0x2400,0x3000) if i not in used)
@@ -625,9 +696,17 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         page_specs.append((page['index'], page['rows'], module.LABEL_SLOT, marks, module.TITLE_SLOT, ids[:-1]))
         if page['key'] == 'modules':
             plan.features['module_host']['controls'] = list(ids[:-1])
+        elif page['key'] in ('mods', 'modsd', 'cdisp', 'cdispd'):
+            page['ids'] = ids[:-1]
         else:
             module.finish(plan, f, page, ids[:-1])
+    if mods:
+        mods_ui.finish(plan, f, by_key['mods'], by_key['modsd'], by_key['mods']['ids'], by_key['modsd']['ids'])
+    if cdisp:
+        cdu.finish(plan, f, by_key['cdisp'], by_key['cdispd'], by_key['cdisp']['ids'], by_key['cdispd']['ids'])
     row_slots, choice_rows = {}, set()
+    if sound:                             # the sound page's rows (the root, or its group page below)
+        row_slots[SOUND_GROUP_INDEX if grouped else PAGE_INDEX] = list(shutter_sound.ROW_SLOTS)
     if plut:
         row_slots[pl.PAGE_INDEX] = list(pl.ROW_SLOTS)      # a choice list (photo_lut_ui)
         choice_rows.add(pl.PAGE_INDEX)
@@ -635,7 +714,8 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         module = page['module']
         if hasattr(module, 'LABEL_SLOTS'):
             row_slots[page['index']] = list(zip(module.LABEL_SLOTS, module.MARK_SLOTS))
-            choice_rows.add(page['index'])
+            if not getattr(module, 'WIDE_VALUES', False):
+                choice_rows.add(page['index'])
     if grouped:
         if sound:
             category_ids['sound'] = claim_ids(1)[0]
@@ -659,10 +739,15 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
             row_slots[STATUS_INDEX] = ([(STATUS_LABEL_SLOTS[k], STATUS_VALUE_SLOTS[k]) for k in status['system']] +
                                        [(group['labels'][k], group['values'][k]) for k in status['members']])
         if sound:
-            page_specs.append((SOUND_GROUP_INDEX,4,ROOT_LABEL_SLOT,ENABLED_VALUE_SLOT,SOUND_GROUP_TITLE_SLOT,ROOT_IDS))
+            page_specs.append((SOUND_GROUP_INDEX,shutter_sound.ROWS,ROOT_LABEL_SLOT,ENABLED_VALUE_SLOT,
+                               SOUND_GROUP_TITLE_SLOT,shutter_sound.ROW_IDS))
+    # Pages longer than one screen scroll as the stock lists do (stock moves the window and
+    # draws the scrollbar): geometry for one screen, the header's high half rows per screen.
+    scrolling = {pl.PAGE_INDEX} if plut else set()
     for index, count, label, value, title, identifiers in page_specs:
-        if count > MAX_ROWS:
+        if count > MAX_ROWS and index not in scrolling:
             raise ValueError(f'Owned menu page {index} has {count} rows; only {MAX_ROWS} fit one screen')
+        visible = min(count, MAX_ROWS)
         is_root = index == PAGE_INDEX
         is_sound_group = grouped and sound and index == SOUND_GROUP_INDEX
         is_module = modules and index == mh.PAGE_INDEX
@@ -684,7 +769,7 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
             struct.pack_into('<I', control, 24, identifiers[i])
             controls.extend(control)
         control_address = plan.alloc(controls)
-        page_events = plut_events if (plut and index == pl.PAGE_INDEX) else owned_events
+        page_events = scroll_events.get(index, owned_events)
         dispatch = plan.alloc(struct.pack('<' + 'I' * count, *([page_events] * count)))
         layout = bytearray(top_layout if menu_tab and is_root else base_layout)
         struct.pack_into('<I', layout, 0, title)
@@ -708,7 +793,7 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         # Menu boxes, label boxes, value boxes. Root filenames get a 330 px
         # value column; choices use a compact '*' marker in a 126 px column.
         boxes, labels, values = [], [], []
-        for row in range(count):
+        for row in range(visible):
             y = ROW_TOP + row * ROW_PITCH
             boxes.extend((72, y, 702, y + 48))
             if index in choice_rows:
@@ -734,7 +819,7 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         if index == POPUP_INDEX:
             boxes, labels, values = [250,280,500,332], [270,284,480,328], [480,280,480,332]
         rectangles = [plan.alloc(struct.pack('<' + 'h' * len(rect), *rect)) for rect in (boxes, labels, values)]
-        geometry = plan.alloc(struct.pack('<4I', count, *rectangles))
+        geometry = plan.alloc(struct.pack('<4I', visible, *rectangles))
         header = leaf_header.copy()
         # Bit 3 makes the leaf replace its parent's drawing. Keep the
         # ancestor tab container visible while retaining owned leaf controls.
@@ -742,12 +827,12 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         header[1:5] = [geometry, layout_address, control_address, dispatch]
         # Low half: total rows. High half: rows per screen. The source leaf
         # only shows three; owned geometry fits all rows and must own capacity.
-        header[5] = (count << 16) | count
+        header[5] = (visible << 16) | count
         plan.put(metas[index], struct.pack('<7I', *header))
         plan.put(tables[index], struct.pack('<8I', f['render'] | 1, (f['dismiss_error'] if index == POPUP_INDEX else zero) | 1, 0x1045FDA1,
                                            (zero + 4) | 1, zero | 1, zero | 1, zero | 1, 0x1045FDA1))
         page_report[str(index)] = {'metadata': hex(metas[index]), 'functions': hex(tables[index]),
-                             'count': count, 'controls': hex(control_address), 'layout': hex(layout_address),
+                             'count': count, 'visible': visible, 'controls': hex(control_address), 'layout': hex(layout_address),
                              'geometry': hex(geometry), 'label_rectangles': [labels[i:i+4] for i in range(0, len(labels), 4)],
                              'value_rectangles': [values[i:i+4] for i in range(0, len(values), 4)],
                              'title_index': title, 'label_start': label, 'value_start': value,
@@ -793,6 +878,10 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         'text_slots': {str(index): dict(title=title, label=label, value=value)
                        for index, _, label, value, title, _ in page_specs},
         'entry_slot': ENTRY_SLOT, 'root_label_slots': group['labels'] if grouped else {},
+        # Each page's global-refresh writer and the slots it declares (register refresh_slots).
+        'refresh_slots': {page['key']: dict(labels=hex(f[page['functions'] + '_labels'] | 1),
+                                            slots=sorted(set(page['refresh_slots']) - {EMPTY_SLOT}))
+                          for page in pages},
         'native_rows': {menu['name']: dict(object=hex(menu['object']), first_row=menu['first_row'],
                                            rows=[dict(key=key, row=menu['first_row']+i, control_id=menu['ids'][i],
                                                       label_slot=by_key[key]['root_slot'], page_index=by_key[key]['index'],
@@ -813,6 +902,17 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
     if menu_tab:
         from . import tab
         tab.add(plan, f['open'])
+    if card:
+        # ensure() makes the state block and restores every page from the card (WL.CFG,
+        # shutter sound...). The menu hooks are live as soon as the loader writes its edits,
+        # but the other load-time functions (photo LUT slot scan, mods) take seconds: a MENU
+        # press in that window ran ensure() on the UI task, whose card reads then queued
+        # behind the loader's and froze the camera until the watchdog reset. Make the block
+        # first, in the loader's task; later callers only find it.
+        boot = plan.alloc(bytes(24))
+        plan.put(boot, assemble(f"push {{r4,lr}};{invoke(f['ensure'])}movs r0,#1;pop {{r4,pc}};", boot, 24))
+        plan.on_load_first(boot)
+        report['boot_ensure'] = hex(boot | 1)
     plan.features['menu_framework'] = report
     if sound:
         report.update(shutter_sound.report(grouped))
