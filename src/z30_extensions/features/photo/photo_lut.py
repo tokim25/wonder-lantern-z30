@@ -15,6 +15,7 @@ WonderLantern Z6-Testflight onto Z30's verified pre-JPEG encode gateway:
     ATS1CPW page validation and cacheable/non-cacheable row maintenance.
 """
 import re
+import sys
 
 from ...assembly import assemble, constant as c, invoke as n, jump
 from ...host.photo_lut import (
@@ -49,7 +50,7 @@ from ...host.photo_lut import (
     YF4_HEADER_BYTES,
     YF4_MAGIC,
 )
-from . import date_stamp, encode_timing, parallel, pipeline, photo_lut_hud as hud_art, photo_lut_popup as popup_art
+from . import date_stamp, encode_timing, parallel, pipeline, photo_lut_hud as hud_art, photo_lut_popup as popup_art, photo_lut_preload as lut_early
 
 # Stock Z30 C 1.20 addresses
 MS_CLOCK = 0xC18EB098
@@ -324,6 +325,7 @@ ENTRY_PICKER = 40
 ENTRY_PICKER_ON = 44   # plut_picker_on() -> 1 while the i-menu LUT picker is up
 ENTRY_POPUP_TICK = 48  # plut_popup_tick(): erase the capture dialog after the shot's LUT work
 ENTRY_POPUP = 52       # plut_draw_popup(mode): the dialog every pre-JPEG effect shares
+ENTRY_PL_TICK, ENTRY_PL_GATE = 56, 60   # only with early loading (photo_lut_preload.ENTRIES)
 # The i-menu photo grid (imenu_page2): the picker is drawn only while it shows.
 IMENU_VIEW, IMENU_SUBSTATE, IMENU_NAV_STATE = 3, 0xC1829070 + 1, 0xC182D8C4
 
@@ -1180,13 +1182,16 @@ def _split_asm(par_for, enabled=SPLIT_ENABLED, pipe_stage=0):
     )
 
 
-def _pool_and_load_asm(mipu_buf, par_for=0, dlt8_fn=0):
-    """plut_release_pool(r0=state) and plut_ensure_loaded(r0=state, r1=slot) -> 1 or error."""
+def _pool_and_load_asm(mipu_buf, par_for=0, dlt8_fn=0, preload=0):
+    """plut_release_pool(r0=state) and plut_ensure_loaded(r0=state, r1=slot) -> 1 or error.
+    preload = photo_lut_preload's block: its task calls the loader too, alone and without the dialog."""
+    popup = 'plut_ld_popup' if preload else 'plut_draw_popup'
     return (
         'plut_release_pool:push {r4-r5,lr};mov r4,r0;'
         f'ldr r5,[r4,#{ST_WRAPPER}];cmp r5,#0;beq rel_done;'
         f'ldr r1,[r4,#{ST_POOL_IDX}];movs r2,#0;'
         f'str r2,[r4,#{ST_WRAPPER}];str r2,[r4,#{ST_TABLE}];str r2,[r4,#{ST_LOADED_SLOT}];'
+        + (f'{c("r3", preload)}str r2,[r3,#{lut_early.PENDING}];' if preload else '') +
         f'dmb sy;mov r0,r5;{n(POOL_FREE)}'
         'rel_done:pop {r4-r5,pc};'
 
@@ -1249,7 +1254,7 @@ def _pool_and_load_asm(mipu_buf, par_for=0, dlt8_fn=0):
         f'ldr r0,[sp,#508];movw r1,#{RGB65_FILE_BYTES};cmp r0,r1;bne no_rg01_hdr;'
         f'mov r0,r6;movw r1,#{YF4_HEADER_BYTES};bl plut_ld_read;cmp r0,#0;bne read_fail;'
         'no_rg01_hdr:'
-        'movs r0,#0;bl plut_draw_popup;'
+        f'movs r0,#0;bl {popup};'
         f'movs r0,#0;str r0,[r4,#{ST_LD_READ}];str r0,[r4,#{ST_LD_DEC}];movs r0,#{LD_KIND_DLTP};str r0,[r4,#{ST_LD_KIND}];'
 
         # Read the DLTC block (dictionary, plane sums, batch sizes) to r9 = table end, then per batch
@@ -1265,7 +1270,9 @@ def _pool_and_load_asm(mipu_buf, par_for=0, dlt8_fn=0):
         f'mov r0,r9;movw r1,#{DLTC_BLOCK_BYTES};bl plut_ld_read;cmp r0,#0;bne read_fail;'
         f'movs r0,#{ST_LD_READ};add r1,sp,#{J_T0};bl plut_ld_time;'
         + ('' if not par_for else
-           f'{c("r0", dlt8_fn | 1)}mov r1,sp;movs r2,#2;movs r3,#1;{n(par_for)}') +
+           (f'ldr r0,[r4,#{ST_BUSY}];cmp r0,#{lut_early.BUSY_EARLY};beq ld_alone;' if preload else '') +
+           f'{c("r0", dlt8_fn | 1)}mov r1,sp;movs r2,#2;movs r3,#1;{n(par_for)}'
+           + ('ld_alone:' if preload else '')) +
         # Then on this core whatever is left (everything without a worker; nothing after a full run).
         f'mov r0,sp;movs r1,#0;movs r2,#2;movs r3,#0;{n(dlt8_fn)}'
         # Record the split (also on a failure: then ST_LD_DEC = bit 31 | J_ERR).
@@ -1276,12 +1283,12 @@ def _pool_and_load_asm(mipu_buf, par_for=0, dlt8_fn=0):
         f'{c("r1", MS_CLOCK)}ldr r1,[r1];ldr r2,[sp,#{J_TEND}];subs r1,r1,r2;str r1,[r4,#{ST_LD_DEC}];'
 
         'chunks_done:'
-        f'movs r0,#{POP_DONE};bl plut_draw_popup;'
+        f'movs r0,#{POP_DONE};bl {popup};'
         f'mov r0,r8;{n(FS_CLOSE)}'
         f'dmb sy;str r5,[r4,#{ST_LOADED_SLOT}];'
         f'{c("r0", MS_CLOCK)}ldr r0,[r0];ldr r1,[sp,#500];subs r0,r0,r1;str r0,[r4,#{ST_LOAD_MS}];'
         'load_ok:movs r0,#1;b load_exit;'
-        f'read_fail:movs r0,#{POP_DONE};bl plut_draw_popup;mov r0,r8;{n(FS_CLOSE)}movs r0,#{R_FS_READ};'
+        f'read_fail:movs r0,#{POP_DONE};bl {popup};mov r0,r8;{n(FS_CLOSE)}movs r0,#{R_FS_READ};'
         'load_exit:add sp,#544;pop {r4-r11,pc};'
 
         # plut_ld_read(r0 = 64-byte aligned buffer, r1 = bytes), r8 = fd -> r0 = 0 when all bytes
@@ -1295,9 +1302,8 @@ def _pool_and_load_asm(mipu_buf, par_for=0, dlt8_fn=0):
         # plut_ld_time(r0 = state field, r1 = &start ms), r4 = state: field += now - start; start = now.
         f'plut_ld_time:{c("r2", MS_CLOCK)}ldr r2,[r2];ldr r3,[r1];str r2,[r1];subs r2,r2,r3;'
         'ldr r3,[r4,r0];add r3,r3,r2;str r3,[r4,r0];bx lr;'
-        f'plut_ld_keep:movs r0,#{POP_KEEP};b.w plut_draw_popup;'
-
-
+        # With early loading plut_ld_keep is photo_lut_preload's.
+        + ('' if preload else f'plut_ld_keep:movs r0,#{POP_KEEP};b.w plut_draw_popup;')
     )
 
 
@@ -1969,9 +1975,9 @@ def _boot_nudge_tick_asm(mipu_buf, stock_snap, done_addr, np3_mipu_buf=0):
     )
 
 
-def _hook_asm(get, state_offset, mipu_buf=0, track_failure=False, notice=0):
+def _hook_asm(get, state_offset, mipu_buf=0, track_failure=False, notice=0, preload=0):
     """photo_lut_hook(r0=args, r1=ctx, r2=site): called from 0x10096EE6 gate. notice = the dialog's
-    state block when it can show "LUT not applied" (0 without)."""
+    state block when it can show "LUT not applied" (0 without). preload = photo_lut_preload's block."""
     from .photo_lut_ui import FAILED_SLOT, SHOT_LIST, SHOT_RECORD_BYTES, SHOT_RECORDS
     # mipu_buf holds the selected slot's parameters: they say nothing about another slot's file.
     direct_isp_skip = '' if not mipu_buf else (
@@ -1990,6 +1996,7 @@ def _hook_asm(get, state_offset, mipu_buf=0, track_failure=False, notice=0):
         # Frame: [0..47] the kernel's descriptor, [48..60] times and result, [64] this photo's record.
         'photo_lut_hook:push {r4-r11,lr};sub sp,#72;'
         'mov r4,r0;mov r5,r1;mov r6,r2;'
+        + ('movs r0,#0;str r0,[sp,#68];' if preload else '') +
         f'{n(get)}cmp r0,#0;beq hook_out;'
         f'{c("r1", state_offset)}add r7,r0,r1;'
         # One LUT a photo. Its first image (the main one; the full-size preview of a RAW-only photo)
@@ -2023,6 +2030,8 @@ def _hook_asm(get, state_offset, mipu_buf=0, track_failure=False, notice=0):
         f'sf_next:ldr r0,[r3,#0];cmp r0,r5;beq sf_ret;adds r3,#{SHOT_RECORD_BYTES};subs r1,#1;bne sf_next;movs r3,#0;sf_ret:bx lr;'
         # The table is taken for a moment (a pool release): this image goes without its LUT.
         'busy_held:clrex;cmp r9,#0;bne hook_out;' + ask_notice.replace('ASK', 'busy_ask') + 'b hook_out;'
+        # Held by an early load: it is told to stop, and this image goes on when it has.
+        + (lut_early.hook_wait(preload, RTOS_SLEEP) if preload else '') +
 
         f'slot_active:cmp r8,#{LUT_SLOTS};bhi hook_out;'
         + direct_isp_skip +
@@ -2053,7 +2062,7 @@ def _hook_asm(get, state_offset, mipu_buf=0, track_failure=False, notice=0):
         'prev_ok:movs r9,#1;'
 
         # Acquire busy guard so pool teardown cannot free our table mid-frame.
-        f'site_ok:add r0,r7,#{ST_BUSY};ldrex r1,[r0];cmp r1,#0;bne busy_held;'
+        f'site_ok:add r0,r7,#{ST_BUSY};ldrex r1,[r0];cmp r1,#0;bne {"site_busy" if preload else "busy_held"};'
         'movs r2,#1;strex r3,r2,[r0];cmp r3,#0;bne site_ok;dmb sy;'
         f'{c("r0", MS_CLOCK)}ldr r0,[r0];str r0,[sp,#32];'
         f'ldr r0,[r7,#{ST_CALLS}];adds r0,#1;str r0,[r7,#{ST_CALLS}];'
@@ -2159,6 +2168,8 @@ def _hook_asm(get, state_offset, mipu_buf=0, track_failure=False, notice=0):
         f'release_busy:ldr r3,[sp,#64];cmp r3,#0;beq rb_unlock;ldr r0,[r3,#0];cmp r0,r5;bne rb_unlock;'
         f'{c("r0", MS_CLOCK)}ldr r0,[r0];str r0,[r3,#8];'
         f'rb_unlock:dmb sy;movs r0,#0;str r0,[r7,#{ST_BUSY}];'
+        # A pool check asked for the table's memory meanwhile: give it back.
+        + ('mov r0,r7;bl plut_pl_pending;' if preload else '') +
         'hook_out:add sp,#72;pop {r4-r11,pc};'
     )
 
@@ -2176,9 +2187,19 @@ def _gate_asm(hooks):
     )
 
 
-def _is_empty_gate_asm(get, state_offset, release_fn):
+def _is_empty_gate_asm(get, state_offset, release_fn, pl_gate=0):
     """Hook at 0x100CC704 (post-check unlock, r0=is_empty, r5=pool_idx): if not empty,
-    unlock, release our 64 MiB lease if held in r5, and re-check emptiness."""
+    unlock, release our 64 MiB lease if held in r5, and re-check emptiness. pl_gate =
+    photo_lut_preload's plut_pl_gate, which also stops an early load and leaves a request
+    with a photo that is using the table."""
+    if pl_gate:
+        return (
+            f'mov r4,r0;mov r0,r5;{n(0x100CC878)}cmp r4,#0;bne emp_out;'
+            f'{n(get)}cmp r0,#0;beq emp_out;{c("r1", state_offset)}add r0,r0,r1;mov r1,r5;{n(pl_gate)}'
+            f'cmp r0,#0;beq emp_out;'
+            f'mov r0,r5;{n(0x100CC890)}mov r0,r5;{n(0x100CC6B6)}mov r4,r0;mov r0,r5;{n(0x100CC878)}'
+            f'emp_out:.balign 4;ldr.w pc,[pc,#0];.word {POOL_IS_EMPTY_RESUME | 1};'
+        )
     return (
         f'mov r4,r0;mov r0,r5;{n(0x100CC878)}'
         'cmp r4,#0;bne emp_out;'
@@ -2198,8 +2219,16 @@ def _is_empty_gate_asm(get, state_offset, release_fn):
     )
 
 
-def _teardown_gate_asm(get, state_offset, release_fn):
+def _teardown_gate_asm(get, state_offset, release_fn, pl_gate=0):
     """Hook at 0x100CC710(r0=pool_idx): release our 64 MiB lease before pool deactivation."""
+    if pl_gate:
+        return (
+            'push {r0-r3,r4,lr};mov r4,r0;'
+            f'{n(get)}cmp r0,#0;beq td_out;{c("r1", state_offset)}add r0,r0,r1;mov r1,r4;{n(pl_gate)}'
+            'td_out:pop {r0-r3,r4,lr};'
+            f'push {{r4,r5,r6,lr}};movs r4,#1;mov r6,r0;{n(0x100CC890)}'
+            f'.balign 4;ldr.w pc,[pc,#0];.word {POOL_TEARDOWN_RESUME | 1};'
+        )
     return (
         'push {r0-r3,r4,lr};mov r4,r0;'
         f'{n(get)}cmp r0,#0;beq td_out;'
@@ -2217,8 +2246,11 @@ def _teardown_gate_asm(get, state_offset, release_fn):
     )
 
 
-def _pool_listener_asm(get, state_offset, release_fn):
+def _pool_listener_asm(get, state_offset, release_fn, pl_gate=0):
     """Core pool listener(r0=pool_idx): the teardown gate's release logic without the stock prologue."""
+    if pl_gate:
+        return (f'push {{r4,lr}};mov r4,r0;{n(get)}cmp r0,#0;beq pl_out;'
+                f'{c("r1", state_offset)}add r0,r0,r1;mov r1,r4;{n(pl_gate)}pl_out:pop {{r4,pc}};')
     return (
         'push {r4,lr};mov r4,r0;'
         f'{n(get)}cmp r0,#0;beq pl_out;'
@@ -2730,7 +2762,8 @@ def _mipu_hook_asm(get, state_offset, mipu_buf, stock_snap, hud_state=None, tick
 def build_core(address, get, state_offset, bitmap_addr, palette_addr, banks_addr, mipu_buf,
                cache_addr, hdr_buf, off_str, empty_str, font_addr, hud_state, ensure, plut_get, is_card, stock_snap,
                hud_pixels=0, hud_desc=0, picker_desc=0, popup_state=0, ram_offset=None, portrait_offset=None,
-               par_for=0, pipe_stage=0, popup_check=0, dlt8_fn=0, np3_get=0, np3_mipu_buf=0, popup_notice=False):
+               par_for=0, pipe_stage=0, popup_check=0, dlt8_fn=0, np3_get=0, np3_mipu_buf=0, popup_notice=False,
+               preload=0):
     """Assemble the Photo LUT hook + loader + NV16/NV12 kernels + cache/HUD as one block.
 
     Entry table:
@@ -2748,10 +2781,15 @@ def build_core(address, get, state_offset, bitmap_addr, palette_addr, banks_addr
       +44: plut_picker_on()       (1 while the i-menu picker is shown or pending)
       +48: plut_popup_tick()      (erase the capture dialog once the shot's LUT work is over)
       +52: plut_draw_popup(mode)  (the shared effects dialog; parallel.par_busy calls it)
+    With preload (photo_lut_preload's block, card builds):
+      +56: plut_pl_tick()         (IMU task: load the selected LUT's table early)
+      +60: plut_pl_gate(state, pool)  (a stock check wants the pool empty)
     """
     entries = ('photo_lut_hook', 'plut_release_pool', 'plut_ensure_loaded', 'plut_scan_slots',
                'plut_apply_preview', 'plut_slot_name', 'plut_next_slot', 'plut_draw_hud', 'plut_hud_tick',
                'plut_open_slot', 'plut_draw_picker', 'plut_picker_on', 'plut_popup_tick', 'plut_draw_popup')
+    if preload:
+        entries += lut_early.ENTRIES
     if ram_offset is None:
         table, guards = ''.join(f'b.w {e};' for e in entries), ''
     else:
@@ -2773,8 +2811,9 @@ def build_core(address, get, state_offset, bitmap_addr, palette_addr, banks_addr
                        f'g_{e}_go:pop {{r0-r5,r12,lr}};b.w {e};')
     src = (
         table + guards
-        + _hook_asm(get, state_offset, mipu_buf, track_failure=bool(np3_get), notice=popup_state if popup_notice else 0)
-        + _pool_and_load_asm(mipu_buf, par_for, dlt8_fn)
+        + _hook_asm(get, state_offset, mipu_buf, track_failure=bool(np3_get), notice=popup_state if popup_notice else 0, preload=preload)
+        + _pool_and_load_asm(mipu_buf, par_for, dlt8_fn, preload)
+        + (lut_early.core_asm(preload, get, state_offset, mipu_buf, sys.modules[__name__]) if preload else '')
         + _slot_cache_and_hud_asm(
             mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
             font_addr, hud_state, ensure, plut_get, is_card, stock_snap,
@@ -2874,6 +2913,11 @@ def add(plan, downstream=False):
     par_for, pipe_stage = parallel.ensure(plan), pipeline.ensure(plan)
     np3_ctrl = plan.features.get('cloud_np3_control')
     np3_get = int(np3_ctrl['functions']['np3_get'], 16) & ~1 if np3_ctrl else 0
+    preload = 0
+    if getattr(plan, 'lut_early_load', False):
+        if not is_card:
+            raise ValueError('lut-early-load: only in card files')
+        preload = (plan.alloc(bytes(lut_early.BLOCK_BYTES + 60)) + 63) & ~63
     dlt8_fn = plan.alloc(bytes(DLT8_CODE_BYTES))
     plan.put(dlt8_fn, assemble(_dlt8_asm(), dlt8_fn, DLT8_CODE_BYTES))
     core_addr = plan.address
@@ -2884,7 +2928,7 @@ def add(plan, downstream=False):
         ram_offset=ram_offset, portrait_offset=portrait_offset,
         par_for=par_for, pipe_stage=pipe_stage,
         popup_check=popup_check, dlt8_fn=dlt8_fn, popup_notice=bool(notice),
-        np3_get=np3_get, np3_mipu_buf=np3_mipu_buf if np3_ctrl else 0,
+        np3_get=np3_get, np3_mipu_buf=np3_mipu_buf if np3_ctrl else 0, preload=preload,
     )
     plan.alloc(core_code)
     # The other effects reach the dialog through parallel.par_busy's cell.
@@ -2921,23 +2965,24 @@ def add(plan, downstream=False):
 
     from ..card import core_api
     core_owned = core_api.owns_gates(plan)
+    pl_gate = core_addr + ENTRY_PL_GATE if preload else 0
     if core_owned:
         # Core owns 0x100CC6F6 / 0x100CC710 and the 0x10096EE6 gate: release as a Core pool listener.
         td_addr = plan.address
-        plan.alloc(assemble(_pool_listener_asm(get, control['state_offset'], release_addr), td_addr,
+        plan.alloc(assemble(_pool_listener_asm(get, control['state_offset'], release_addr, pl_gate), td_addr,
                             TEARDOWN_GATE_BYTES))
         core_api.add_pool_listener(plan, td_addr)
     else:
         # Install automatic release gate at 0x100CC6F6 (is_pool_empty) and 0x100CC710 (teardown).
         emp_addr = plan.address
-        emp_code = assemble(_is_empty_gate_asm(get, control['state_offset'], release_addr), emp_addr,
+        emp_code = assemble(_is_empty_gate_asm(get, control['state_offset'], release_addr, pl_gate), emp_addr,
                             TEARDOWN_GATE_BYTES)
         plan.alloc(emp_code)
         plan.edit(POOL_IS_EMPTY, jump(POOL_IS_EMPTY, emp_addr, len(POOL_IS_EMPTY_EXPECTED)),
                   'Photo LUT: release 64 MiB pool lease when stock checks pool emptiness', POOL_IS_EMPTY_EXPECTED)
 
         td_addr = plan.address
-        td_code = assemble(_teardown_gate_asm(get, control['state_offset'], release_addr), td_addr,
+        td_code = assemble(_teardown_gate_asm(get, control['state_offset'], release_addr, pl_gate), td_addr,
                            TEARDOWN_GATE_BYTES)
         plan.alloc(td_code)
         plan.edit(POOL_TEARDOWN, jump(POOL_TEARDOWN, td_addr, len(POOL_TEARDOWN_EXPECTED)),
@@ -3003,6 +3048,13 @@ def add(plan, downstream=False):
             nudge_src = ramify(nudge_src, ram_offset)
         plan.put(nudge_addr, assemble(nudge_src, nudge_addr, BOOT_NUDGE_BYTES))
         plan.imu_extras = list(getattr(plan, 'imu_extras', ())) + [nudge_addr]
+        if preload:
+            plan.imu_extras.append(core_addr + ENTRY_PL_TICK)
+            info['early_load'] = dict(
+                block=hex(preload), tick=hex((core_addr + ENTRY_PL_TICK) | 1), gate=hex(pl_gate | 1),
+                task=f'core field {lut_early.TASK_CORE}, priority {lut_early.TASK_PRIORITY}, stack {lut_early.TASK_STACK}',
+                starts=f'{lut_early.SETTLE_MS} ms of idle photo live view, from {lut_early.AFTER_MS} ms of uptime',
+                camera_verified=False)
         info.update(boot_preview=hex(boot | 1), boot_nudge=hex(nudge_addr | 1),
                     boot_buffer=hex(hdr_buf), slot_cache=hex(cache_addr),
                     stock_snap=hex(stock_snap), mipu_buf=hex(mipu_buf))

@@ -11,14 +11,14 @@ from .platform.z30_120 import BASE, STOCK_SHA256, STOCK_SIZE, sha256
 PRESETS = ('full', 'liveview-dual', 'custom-disp', 'red-night', 'shutter-sound', 'm900', 'mtp-fast', 'video-rot',
            'bitrate-slowmo-uncap', 'aspect-profiles', 'photo-zebra', 'wifi-5ghz', 'date-stamp', 'film-grain', 'soft-focus', 'skin-soften', 'portrait-ui',
            'gyro-evr', '3d-tracking', 'af-frame-colour', 'af-tracker', 'focus-lock', 'level-type-a', 'iso-double-click', 'focal-length', 'photo-lut', 'imenu-page2', 'nef-menu', 'nef-uncompressed', 'nef-compressed',
-           'battery-percent', 'net-priority', 'af-priority', 'starlight', 'pre-capture', 'live-photo', 'open-gate', 'subject-shield', 'track-recover', 'af-jump-confirm', 'format-keep', 'auto-arm')
+           'battery-percent', 'net-priority', 'af-priority', 'starlight', 'pre-capture', 'live-photo', 'open-gate', 'subject-shield', 'track-recover', 'af-jump-confirm', 'format-keep', 'auto-arm', 'lut-early-load')
 LEGACY_PRESETS = ('modular', 'fn-zebra', 'imu-embedding')
 FEATURE_ORDER = ('liveview-dual', 'custom-disp', 'red-night', 'm900', 'shutter-sound', 'mtp-fast', 'video-rot',
                  'bitrate-slowmo-uncap', 'aspect-profiles', 'photo-zebra', 'imenu-page2', 'wifi-5ghz', 'skin-soften', 'soft-focus', 'photo-lut', 'film-grain', 'date-stamp', 'portrait-ui',
                  'gyro-evr', '3d-tracking', 'af-frame-colour', 'af-tracker', 'focus-lock', 'level-type-a', 'iso-double-click', 'focal-length', 'nef-menu', 'nef-uncompressed', 'nef-compressed',
-                 'battery-percent', 'net-priority', 'af-priority', 'starlight', 'pre-capture', 'live-photo', 'open-gate', 'subject-shield', 'track-recover', 'af-jump-confirm', 'format-keep', 'auto-arm')
+                 'battery-percent', 'net-priority', 'af-priority', 'starlight', 'pre-capture', 'live-photo', 'open-gate', 'subject-shield', 'track-recover', 'af-jump-confirm', 'format-keep', 'auto-arm', 'lut-early-load')
 # Opt-in builds, not part of full.
-EXPERIMENTAL_FEATURES = ('battery-percent', 'net-priority', 'af-priority', 'subject-shield', 'track-recover', 'format-keep', 'auto-arm')
+EXPERIMENTAL_FEATURES = ('battery-percent', 'net-priority', 'af-priority', 'subject-shield', 'track-recover', 'format-keep', 'auto-arm', 'lut-early-load')
 # Only in card files with the menu tab and the ready banner; full leaves them out of other builds.
 CARD_FEATURES = ('pre-capture', 'live-photo', 'open-gate')
 # Replaced in full by custom-disp (still available as standalone opt-in presets).
@@ -88,6 +88,9 @@ def build(source, preset='full', *, aspect_trace=False, aspect_border=False,
     if 'format-keep' in features and (not card or core_api):
         # A flashed build has no patch file to lose; card mods bring files of their own, which it does not know.
         raise ValueError('format-keep: only in card files, and not together with card mods')
+    if 'lut-early-load' in features and (not card or 'photo-lut' not in features or not {'af-tracker', 'gyro-evr'} & set(features)):
+        # Its buffer is in the patch's RAM, and the IMU stub of one of those two calls its tick.
+        raise ValueError('lut-early-load: only in card files, with photo-lut and af-tracker or gyro-evr')
     if slow_preview and 'starlight' not in selected:
         features = [f for f in features if f != 'starlight']
     if slow_preview and 'starlight' in features:
@@ -309,6 +312,7 @@ def build(source, preset='full', *, aspect_trace=False, aspect_border=False,
     if 'photo-lut' in features:
         # Third on 0x10096EE6: LUT grades pixels before film-grain and date-stamp.
         from .features.photo.photo_lut import add
+        plan.lut_early_load = 'lut-early-load' in features
         add(plan, downstream=('film-grain' in features or 'date-stamp' in features))
         # Cards: the live-view icon of the engine in use (Cloud Color / Photo LUT).
         from .features.photo.color_badge import add as add_color_badge
