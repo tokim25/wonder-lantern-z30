@@ -20,7 +20,7 @@ class PreciseCaptureTest(unittest.TestCase):
             source = Path(directory) / 'identity.cube'
             source.write_text(text, encoding='ascii')
             target = source.with_suffix('.YF4')
-            info = lut.build_yf4_file(source, target, precise=True)
+            info = lut.build_dltp_from_cube_text(text, target, precise=True, pairs=False)
             header, _, raw = lut.read_table_file(target)
         self.assertEqual(info['bytes'], lut.DLTP_RGB65_FILE_BYTES)
         self.assertEqual(hashlib.sha256(raw).digest(), header[16:48])
@@ -38,6 +38,49 @@ class PreciseCaptureTest(unittest.TestCase):
             count += np.count_nonzero(valid)
         self.assertEqual(count, 3917576)
         np.testing.assert_array_equal(words[128, 128], 0x808000 + np.arange(256))
+
+    def test_pairs_file(self):
+        """The file the camera's kernels get by default: what they make of it is the cube's colour, the
+        odd rows repeat the even ones, and half of the table's data need not be read."""
+        self.assertTrue(lut.CHROMA_PAIRS)
+        n = 9
+        rows = [((r / 8) ** 1.2, .1 + .8 * g / 8, (b / 8) ** .8) for b in range(n) for g in range(n) for r in range(n)]
+        text = f'LUT_3D_SIZE {n}\n' + ''.join('%.9f %.9f %.9f\n' % row for row in rows)
+        exact = np.frombuffer(lut.generate_precise_payload(n, rows), np.uint8).reshape(256, 256, 256, 4)
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'look.cube'
+            source.write_text(text, encoding='ascii')
+            target = source.with_suffix('.YF4')
+            info = lut.build_yf4_file(source, target, precise=True)
+            header, _, raw = lut.read_table_file(target)
+        whole = lut.compress_yf4_payload_to_dltp(exact.tobytes(), with_stats=True)[1]
+        self.assertLess(info['used_bytes'], .56 * whole['used_bytes'])
+        self.assertEqual(info['bytes'], lut.DLTP_RGB65_FILE_BYTES)
+        self.assertEqual(hashlib.sha256(raw).digest(), header[16:48])
+        t = np.frombuffer(raw, np.uint8).reshape(256, 256, 256, 4)
+        even = t[0::2, 0::2]
+        for i, j in ((0, 1), (1, 0), (1, 1)):
+            np.testing.assert_array_equal(t[i::2, j::2], even)
+        # Two neighbours of one chroma and nearly one luma, as plut_apply_nv16 maps them, against the exact table.
+        rng = np.random.default_rng(3)
+        ys, cb, cr = rng.integers(16, 240, (2, 200000)), *rng.integers(96, 161, (2, 200000))
+        ys[1] = ys[0] + rng.integers(-2, 3, 200000)
+        a, b = (t[cr & ~1, cb & ~1, y].astype(int) for y in ys)
+        c, d = (exact[cr, cb, y].astype(int) for y in ys)
+        self.assertLessEqual(max(np.abs(a[:, 0] - c[:, 0]).max(), np.abs(b[:, 0] - d[:, 0]).max()), 1)
+        got = np.minimum(255, ((a[:, 1:3] + b[:, 1:3] + 1) >> 1) + np.stack((cb & 1, cr & 1), 1))
+        error = got - (c[:, 1:3] + d[:, 1:3]) / 2
+        self.assertLessEqual(np.abs(error).max(), 2)
+        self.assertLess(np.abs(error.mean(0)).max(), .1)             # no colour cast
+
+    def test_pairs_of_a_finished_table(self):
+        exact = np.zeros((256, 256, 256, 4), np.uint8)
+        cr, cb = np.arange(256)[:, None, None], np.arange(256)[None, :, None]
+        exact[..., 0], exact[..., 1], exact[..., 2] = np.arange(256), cb, cr
+        t = np.frombuffer(lut.pair_payload(exact.tobytes()), np.uint8).reshape(exact.shape)
+        np.testing.assert_array_equal(t[..., 0], exact[..., 0])
+        np.testing.assert_array_equal(t[..., 1], np.broadcast_to(cb & ~1, t.shape[:3]))     # + the bit = Cb
+        np.testing.assert_array_equal(t[..., 2], np.broadcast_to(cr & ~1, t.shape[:3]))
 
     def test_non_linear_native_grid(self):
         # Knots at thirds cannot all be represented on the legacy 65-point grid.

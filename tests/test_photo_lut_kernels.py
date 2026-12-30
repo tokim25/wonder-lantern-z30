@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Wonder Lantern Z30 contributors
 # https://github.com/WonderLantern/wonder-lantern-z30
-"""The Photo LUT NV16 / NV12 kernels (DLTP: Q16 layout, inverted chroma) match a Python model byte for
-byte, at every strength."""
+"""The Photo LUT NV16 / NV12 kernels (DLTP: Q16 layout, inverted chroma, the rows of even chroma only)
+match a Python model byte for byte, at every strength."""
 import itertools
 import random
 import struct
@@ -83,6 +83,9 @@ def _entry(index):
     return h ^ (h >> 13)
 
 
+LOW = int(pl.CHROMA_PAIRS)     # the chroma bits a kernel drops before the table and adds to its result
+
+
 def _index(y, cb, cr):
     """Word of (Y, Cb, Cr) in the Q16 layout, from the pool."""
     return (cr ^ 128) * (pl.D2_PLANE_STRIDE // 4) + cb * 256 + cb // 8 + y
@@ -102,7 +105,7 @@ def _model(fmt, strength, rows, width, pitch, y, uv, entries):
             pos = [r * pitch + x, r * pitch + x + 1]
             if fmt == 12:
                 pos += [(r + 1) * pitch + x, (r + 1) * pitch + x + 1]
-            e = [_ycc(entries[_index(y[p], cb, cr)]) for p in pos]
+            e = [_ycc(entries[_index(y[p], cb & ~LOW, cr & ~LOW)]) for p in pos]
             for p, ent in zip(pos, e):
                 oy[p] = _blend(y[p], ent[0], strength)
             if fmt == 16:
@@ -110,19 +113,20 @@ def _model(fmt, strength, rows, width, pitch, y, uv, entries):
             else:
                 ncb = (sum(v[1] for v in e) + 2) >> 2
                 ncr = (sum(v[2] for v in e) + 2) >> 2
+            ncb, ncr = min(255, ncb + (cb & LOW)), min(255, ncr + (cr & LOW))
             ouv[c0 + x] = _blend(cb, ncb, strength)
             ouv[c0 + x + 1] = _blend(cr, ncr, strength)
     return oy, ouv
 
 
 def _fill(u, fmt, rows, width, pitch, y, uv):
-    """Write the entries the image uses; returns {word: entry}."""
+    """Write the entries the image uses, and nothing in the rows of odd chroma; returns {word: entry}."""
     entries = {}
     for r in range(rows):
         for x in range(0, width, 2):
             c = (r if fmt == 16 else r // 2) * pitch + x
             for dy in (r * pitch + x, r * pitch + x + 1):
-                idx = _index(y[dy], uv[c], uv[c + 1])
+                idx = _index(y[dy], uv[c] & ~LOW, uv[c + 1] & ~LOW)
                 if idx not in entries:
                     entries[idx] = _entry(idx)
                     u.mem_write(TABLE + 4 * idx, struct.pack('<I', entries[idx]))
@@ -588,12 +592,12 @@ class LutKernelTest(unittest.TestCase):
         d = 1 if fmt == 16 else 2
         yy = planes[0].reshape(h // d, d, w // 2, 2).astype(np.int32)      # row, sub-row, pair, pixel
         cc = planes[1].reshape(h // d, w // 2, 2).astype(np.int32)
-        e = words[_index(yy, cc[:, None, :, None, 0], cc[:, None, :, None, 1])]
+        e = words[_index(yy, cc[:, None, :, None, 0] & ~LOW, cc[:, None, :, None, 1] & ~LOW)]
         self.assertTrue(np.array_equal(np.frombuffer(u.mem_read(y, w * h), np.uint8).reshape(yy.shape),
                                        blend(yy, (e & 0xFF).astype(np.int32))))
         for i, shift in ((0, 16), (1, 24)):
             s = (255 - (e >> shift & 0xFF).astype(np.int32)).sum(axis=(1, 3))
-            mean = (s + 1) >> 1 if fmt == 16 else (s + 2) >> 2
+            mean = np.minimum(255, ((s + 1) >> 1 if fmt == 16 else (s + 2) >> 2) + (cc[..., i] & LOW))
             got = np.frombuffer(u.mem_read(uv, w * h // d), np.uint8).reshape(cc.shape)[..., i]
             self.assertTrue(np.array_equal(got, blend(cc[..., i], mean)))
         word = lambda off: struct.unpack('<I', u.mem_read(STATE + pipe.PIPE_OFFSET + off, 4))[0]

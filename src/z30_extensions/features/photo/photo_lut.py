@@ -36,6 +36,7 @@ from ...host.photo_lut import (
     MIPU_FLAG_RGB65,
     MIPU_MAGIC,
     MIPU_TOTAL_BYTES,
+    CHROMA_PAIRS,
     Q16_BASE_OFFSET,
     Q16_K,
     RGB65_BLOCK_BYTES,
@@ -212,7 +213,7 @@ R_POOL_ALLOC = R_POOL_NO_AVAIL
 # this belongs to an earlier photo.
 SHOT_WINDOW_MS = 5000
 
-CORE_BYTES = 24576
+CORE_BYTES = 25600
 # The kernels prefetch each next row of a tile (PLD): 'on', 'off', or 'ab' = on for every other
 # photo (ST_COUNT odd before the photo), for an on-camera comparison in one sitting. The history
 # entry's bits 8..15 (mode >> 8) record it: 1 = PLD.
@@ -776,6 +777,16 @@ def _usub8(rd, rn, rm):
     return f'.hword {0xFAC0 | _reg(rn):#06x};.hword {0xF040 | _reg(rd) << 8 | _reg(rm):#06x};'
 
 
+def _uqadd8(rd, rn, rm):
+    """UQADD8 rd, rn, rm (unsigned bytewise add, held at 255) as raw Thumb-2."""
+    return f'.hword {0xFA80 | _reg(rn):#06x};.hword {0xF050 | _reg(rd) << 8 | _reg(rm):#06x};'
+
+
+def _uqsub8(rd, rn, rm):
+    """UQSUB8 rd, rn, rm (unsigned bytewise subtract, held at 0) as raw Thumb-2."""
+    return f'.hword {0xFAC0 | _reg(rn):#06x};.hword {0xF050 | _reg(rd) << 8 | _reg(rm):#06x};'
+
+
 def _shadd8(rd, rn, rm):
     """SHADD8 rd, rn, rm (signed halving add per byte: floor((rn + rm) / 2)) as raw Thumb-2."""
     return f'.hword {0xFA80 | _reg(rn):#06x};.hword {0xF020 | _reg(rd) << 8 | _reg(rm):#06x};'
@@ -808,7 +819,7 @@ def _dsp(src):
     (keystone's Thumb mode has none); the rest of the text goes through unchanged."""
     ops = {
         'smlawb': _smlaw, 'smlawt': lambda *r: _smlaw(*r, top=True), 'uhadd8': _uhadd8, 'uhsub8': _uhsub8,
-        'usub8': _usub8, 'shadd8': _shadd8, 'shsub8': _shsub8, 'uxtab16': _uxtab16,
+        'usub8': _usub8, 'uqadd8': _uqadd8, 'uqsub8': _uqsub8, 'shadd8': _shadd8, 'shsub8': _shsub8, 'uxtab16': _uxtab16,
         'uxtb16': lambda rd, *r: _uxtab16(rd, None, *r), 'pkhbt': _pkh, 'pkhtb': lambda *r: _pkh(*r, top=True),
     }
 
@@ -829,11 +840,18 @@ def _dsp(src):
 # instructions, but the BICs and UXTBs go along with loads and packing. r11 = Q16_K4, r8 = table base.
 Q16_K4 = 4 * Q16_K
 
+# With CHROMA_PAIRS the kernels read only the table's rows of even Cb and even Cr, a quarter of it, and
+# put the low bit each chroma byte lost back onto the result (held at 255): most of the time a kernel
+# takes beyond its instructions is spent waiting for table lines, and the second-level cache is 64 KiB.
+# The files hold each group of 2 x 2 rows' mean there (host/photo_lut.py, generate_pairs_payload).
+LOW_BITS = '#0x01010101'
+
 # 8 NV16 pixels, Y at [r4,#@] and UV at [r5,#@], up to the packed words: r0, r1 = Y, r3, r2 = UV
 # still inverted (~Cb, ~Cr). Per pair: BFI the odd Y into byte 1 (the entries' pad), UHADD8 of the
 # two entries for the chroma (the BFI leaves bytes 2 and 3 alone): ~((~a + ~b) >> 1) == (a + b + 1) >> 1.
 _NV16_GROUP = (
-    'ldrd r0,r1,[r5,#@];ldrd r2,r3,[r4,#@];smlawt r6,r11,r1,r8;smlawb r1,r11,r1,r8;'
+    'ldrd r0,r1,[r5,#@];ldrd r2,r3,[r4,#@];' + (f'bic r0,r0,{LOW_BITS};bic r1,r1,{LOW_BITS};' if CHROMA_PAIRS else '') +
+    'smlawt r6,r11,r1,r8;smlawb r1,r11,r1,r8;'
     'smlawb r7,r11,r0,r8;smlawt r0,r11,r0,r8;bic r1,r1,#3;uxtb r9,r3,ror #8;uxtb r10,r2;uxtb r12,r3;'
     'ldr r9,[r1,r9,lsl #2];bic r7,r7,#3;ldr r1,[r1,r12,lsl #2];uxtb r12,r2,ror #8;'
     'ldr r10,[r7,r10,lsl #2];uxtb lr,r3,ror #16;ldr r7,[r7,r12,lsl #2];bic r6,r6,#3;'
@@ -849,7 +867,8 @@ _NV16_GROUP = (
 # in halfwords (A low, B high; Cb plain, Cr rotated by 8), + 1 and BIC leave each mean in bits 9:2.
 # r3, r2 = row 1 to pack, r6, lr = row 0, r9 = the Cr sums, r0 = the Cb sums.
 _NV12_GROUP = (
-    'ldr r0,[r5,#@];ldr r1,[r4,#@];ldr r2,[r10,#@];smlawb r3,r11,r0,r8;smlawt r0,r11,r0,r8;'
+    'ldr r0,[r5,#@];ldr r1,[r4,#@];ldr r2,[r10,#@];' + (f'bic r0,r0,{LOW_BITS};' if CHROMA_PAIRS else '') +
+    'smlawb r3,r11,r0,r8;smlawt r0,r11,r0,r8;'
     'uxtb r6,r1;uxtb r7,r1,ror #8;bic r3,r3,#3;uxtb r9,r2;uxtb r12,r2,ror #8;uxtb lr,r1,ror #16;'
     'ldr r6,[r3,r6,lsl #2];uxtb r1,r1,ror #24;ldr r12,[r3,r12,lsl #2];bic r0,r0,#3;'
     'ldr r7,[r3,r7,lsl #2];ldr r3,[r3,r9,lsl #2];uxtb r9,r2,ror #24;ldr lr,[r0,lr,lsl #2];'
@@ -895,10 +914,14 @@ def _blend_words(k, luma, chroma, zero):
 def _nv16_group(k, off, post=0):
     """8 NV16 pixels at strength k: Y bytes [r4 + off, +8), UV [r5 + off, +8), in place (post: off is
     0 and the stores advance r4 and r5 by it). Scratch: all but r4, r5, r8, r11, sp."""
-    if k == 0:
+    if k == 0 and CHROMA_PAIRS:
+        end = ('eor r2,r2,#0xffffffff;ldrd r6,r7,[r5,#@];pkhbt r0,r10,r0;eor r3,r3,#0xffffffff;'
+               f'pkhbt r1,r1,lr;and r6,r6,{LOW_BITS};uqadd8 r3,r3,r6;and r7,r7,{LOW_BITS};uqadd8 r2,r2,r7;')
+    elif k == 0:
         end = 'eor r2,r2,#0xffffffff;pkhbt r0,r10,r0;eor r3,r3,#0xffffffff;pkhbt r1,r1,lr;'
     else:
         end = ('pkhbt r0,r10,r0;ldrd r6,r7,[r5,#@];pkhbt r1,r1,lr;ldrd r9,r10,[r4,#@];'
+               + (f'and r12,r6,{LOW_BITS};uqsub8 r3,r3,r12;and r12,r7,{LOW_BITS};uqsub8 r2,r2,r12;' if CHROMA_PAIRS else '')
                + _blend_words(k, (('r0', 'r9'), ('r1', 'r10')), (('r3', 'r6'), ('r2', 'r7')), 'r12'))
     at = f'],#{post};' if post else f',#{off}];'
     return _dsp((_NV16_GROUP + end).replace('@', str(off))) + f'strd r3,r2,[r5{at}strd r0,r1,[r4{at}'
@@ -911,10 +934,12 @@ def _nv12_group(k, off, post=0):
     y0, y1, uv = f'str r6,[r4{at}', f'str r1,[r10{at}', f'str r0,[r5{at}'
     if k == 0:
         end = ('pkhbt r1,r3,r2;add r0,r0,#0x10001;' + y1 + 'bic r0,r0,#0x30003;pkhbt r6,r6,lr;'
-               'orr r0,r7,r0,ror #8;' + y0 + 'mvn r0,r0,ror #26;' + uv)
+               + ('ldr r1,[r5,#@];' if CHROMA_PAIRS else '') + 'orr r0,r7,r0,ror #8;' + y0
+               + (f'and r1,r1,{LOW_BITS};mvn r0,r0,ror #26;uqadd8 r0,r0,r1;' if CHROMA_PAIRS else 'mvn r0,r0,ror #26;') + uv)
     else:
         end = ('pkhbt r1,r3,r2;add r0,r0,#0x10001;ldr r2,[r5,#@];bic r0,r0,#0x30003;pkhbt r6,r6,lr;'
                'orr r0,r7,r0,ror #8;ldr r3,[r4,#@];ror r0,r0,#26;ldr r9,[r10,#@];'
+               + (f'and r12,r2,{LOW_BITS};uqsub8 r0,r0,r12;' if CHROMA_PAIRS else '')
                + _blend_words(k, (('r6', 'r3'), ('r1', 'r9')), (('r0', 'r2'),), 'r12') + y0 + y1 + uv)
     return _dsp((_NV12_GROUP + end).replace('@', str(off)))
 
@@ -1006,22 +1031,25 @@ def _kernel_asm(fmt):
     two = ',lsl #1' if rows == 2 else ''
     popup = lambda mode, skip: (
         f'ldr r1,[sp,#{K_H}];cmp r1,#512;blo {skip};movs r0,#{mode};bl plut_draw_popup;')
+    even = lambda uv: f'bic {uv},{uv},{LOW_BITS};' if CHROMA_PAIRS else ''
+    low_bits = lambda out, tmp, shift='': (
+        f'ldrh {tmp},[r5];and {tmp},{tmp},{LOW_BITS};{shift}' + _uqadd8(out, out, tmp) if CHROMA_PAIRS else '')
     if fmt == 16:
         # A pixel pair: r1 = Y0 | Y1 << 8 | Cb << 16 | Cr << 24.
         pair = (
-            _dsp('ldrh r2,[r5];smlawb r2,r11,r2,r8;bic r2,r2,#3;ldrb r0,[r4];ldrb r1,[r4,#1];'
+            _dsp('ldrh r2,[r5];' + even('r2') + 'smlawb r2,r11,r2,r8;bic r2,r2,#3;ldrb r0,[r4];ldrb r1,[r4,#1];'
                  'ldr r0,[r2,r0,lsl #2];ldr r3,[r2,r1,lsl #2];uhadd8 r1,r0,r3;')
-            + 'mvn r1,r1;bfi r1,r0,#0,#8;bfi r1,r3,#8,#8;'
+            + 'mvn r1,r1;' + low_bits('r1', 'r2', 'lsls r2,r2,#16;') + 'bfi r1,r0,#0,#8;bfi r1,r3,#8,#8;'
             f'ldr r2,[sp,#{K_STRENGTH}];cbz r2,{pfx}_twb;'
             'ldrh r0,[r4];ldrh r3,[r5];orr r0,r0,r3,lsl #16;bl plut_blend_word;mov r1,r0;'
             f'{pfx}_twb:strh r1,[r4],#2;lsrs r1,r1,#16;strh r1,[r5],#2;')
     else:
         # A 2x2 block: r6 = Y of row 0 | row 1 << 16, r7 = Cb | Cr << 8.
         pair = (
-            _dsp('ldrh r2,[r5];smlawb r2,r11,r2,r8;bic r2,r2,#3;ldrb r6,[r4];ldrb r1,[r4,#1];ldrb r7,[r10];'
+            _dsp('ldrh r2,[r5];' + even('r2') + 'smlawb r2,r11,r2,r8;bic r2,r2,#3;ldrb r6,[r4];ldrb r1,[r4,#1];ldrb r7,[r10];'
                  'ldrb r3,[r10,#1];ldr r6,[r2,r6,lsl #2];ldr r1,[r2,r1,lsl #2];ldr r7,[r2,r7,lsl #2];'
                  'ldr r3,[r2,r3,lsl #2];')
-            + _nv12_chroma('r6', 'r1', 'r7', 'r3', 'r2') + _pkh('r6', 'r6', 'r7') + 'mov r7,r2;'
+            + _nv12_chroma('r6', 'r1', 'r7', 'r3', 'r2') + low_bits('r2', 'r1') + _pkh('r6', 'r6', 'r7') + 'mov r7,r2;'
             f'ldr r2,[sp,#{K_STRENGTH}];cbz r2,{pfx}_twb;'
             'ldrh r0,[r4];ldrh r1,[r10];orr r0,r0,r1,lsl #16;mov r1,r6;bl plut_blend_word;mov r6,r0;'
             'ldrh r0,[r5];mov r1,r7;bl plut_blend_word;mov r7,r0;'

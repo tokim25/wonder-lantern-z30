@@ -109,6 +109,9 @@ DLTP_TRAILER_BYTES = 1024
 DLTP_PAYLOAD_BYTES = DLTC_PAYLOAD_BYTES + DLTP_TRAILER_BYTES
 DLTP_FILE_BYTES = YF4_HEADER_BYTES + DLTP_PAYLOAD_BYTES
 DLTP_RGB65_FILE_BYTES = RGB65_FILE_BYTES + DLTP_PAYLOAD_BYTES
+# The camera's kernels use only the rows of even Cb and even Cr and add the dropped bits to the result
+# (pair_planes): a quarter of the table to wait for, and half as much to read from the card.
+CHROMA_PAIRS = True
 Q16_K = 0x01002000                                                   # 256 + 1/8 in Q16
 Q16_PLANE_STRIDE = DLTC_PLANE_STRIDE
 Q16_BASE_OFFSET = 128 * Q16_PLANE_STRIDE                             # 0x02004000: signed Cr 0
@@ -279,19 +282,14 @@ def resample_to_65_u16(size, rows):
     return np.floor(np.clip(t, 0.0, 1.0) * 65535.0 + 0.5).astype(np.uint16)
 
 
-def generate_precise_payload(size, rows):
-    """Sample the original .cube in float64 using full-range BT.601, Y fastest.
-
-    Only the final Y/Cb/Cr channels are quantized. Keep the RGB65 preview and
-    Z6-compatible integer generator independent of this optional capture path.
-    """
+def _precise_planes(size, rows):
+    """Per Cr, the .cube's [Cb, Y, (Y, Cb, Cr)] output in float64, 0..255, using full-range BT.601."""
     import numpy as np
     cube = np.asarray(rows, dtype=np.float64).reshape(size, size, size, 3)
     if not np.isfinite(cube).all():
         raise ValueError('Non-finite RGB value in .cube')
     y = np.arange(256, dtype=np.float64)[None, :]
     u = np.arange(256, dtype=np.float64)[:, None] - 128
-    out = np.zeros((256, 256, 256, 4), dtype=np.uint8)
     # One Cr plane at a time to bound the interpolation scratch space.
     coords = np.empty((256, 256, 3), dtype=np.float64)
     coords[..., 2] = (y + 1.772 * u) / 255
@@ -303,9 +301,53 @@ def generate_precise_payload(size, rows):
         np.clip(rgb, 0, 1, out=rgb)
         r, g, b = np.moveaxis(rgb * 255, -1, 0)
         luma = 0.299 * r + 0.587 * g + 0.114 * b
-        for channel, value in enumerate((luma, 128 + (b - luma) / 1.772, 128 + (r - luma) / 1.402)):
-            out[cr, ..., channel] = np.clip(np.floor(value + 0.5), 0, 255)
+        yield np.stack((luma, 128 + (b - luma) / 1.772, 128 + (r - luma) / 1.402), axis=-1)
+
+
+def generate_precise_payload(size, rows):
+    """Sample the original .cube in float64 using full-range BT.601, Y fastest.
+
+    Only the final Y/Cb/Cr channels are quantized. Keep the RGB65 preview and
+    Z6-compatible integer generator independent of this optional capture path.
+    """
+    import numpy as np
+    out = np.zeros((256, 256, 256, 4), dtype=np.uint8)
+    for cr, plane in enumerate(_precise_planes(size, rows)):
+        out[cr, ..., :3] = np.clip(np.floor(plane + 0.5), 0, 255)
     return out.tobytes()
+
+
+def pair_planes(planes):
+    """The 64 MiB payload the CHROMA_PAIRS kernels read, from 256 Cr planes of [Cb, Y, (Y, Cb, Cr)].
+
+    The kernels look a pixel up at (Y, Cb & ~1, Cr & ~1) and add the two dropped bits to the Cb and Cr
+    they find. Each entry there is therefore the mean of its 2 x 2 chroma values, less the bits that
+    come back. Chroma is rounded at .55, not .5: the kernels round a pixel pair's mean up. The odd rows
+    and planes repeat the even ones: nothing of them has to be read from the card but their row heads,
+    and a build without CHROMA_PAIRS still shows nearly the same colours with such a file."""
+    import numpy as np
+    out = np.zeros((256, 256, 256, 4), dtype=np.uint8)
+    total = 0
+    for cr, plane in enumerate(planes):
+        plane = np.asarray(plane, dtype=np.float64)
+        total = total + plane[0::2] + plane[1::2] - np.array([0, 1, 2 * (cr & 1)])
+        if cr & 1:
+            q = np.clip(np.floor(total / 4 + np.array([0.5, 0.45, 0.45])), 0, 255).astype(np.uint8)
+            for i in (cr - 1, cr):
+                out[i, 0::2, :, :3] = out[i, 1::2, :, :3] = q
+            total = 0
+    return out.tobytes()
+
+
+def generate_pairs_payload(size, rows):
+    """pair_planes of the original .cube, sampled in float64 (nothing is rounded twice)."""
+    return pair_planes(_precise_planes(size, rows))
+
+
+def pair_payload(payload):
+    """pair_planes of a finished 64 MiB [Y, Cb, Cr, x] payload."""
+    import numpy as np
+    return pair_planes(np.frombuffer(payload, np.uint8).reshape(256, 256, 256, 4)[..., :3])
 
 
 def generate_yf4_payload(grid65_u16):
@@ -1048,9 +1090,12 @@ def build_dltp_from_yf4(yf4_path, out_path):
     return _write_dltp(header, hdr_len, payload, out_path, yf4_path)
 
 
-def build_dltp_from_cube_text(cube_text, out_path, title=None, source='<cube>', *, precise=False):
-    """Convert a .cube string into a DLTP .YF4 (1024 B RGB65 header + DLTP payload), the camera's table."""
+def build_dltp_from_cube_text(cube_text, out_path, title=None, source='<cube>', *, precise=False, pairs=CHROMA_PAIRS):
+    """Convert a .cube string into a DLTP .YF4 (1024 B RGB65 header + DLTP payload), the camera's table;
+    pairs: made for the CHROMA_PAIRS kernels."""
     header, payload, metadata = _compile_capture(cube_text, title, source, precise)
+    if pairs:
+        payload = generate_pairs_payload(*parse_cube_text(cube_text)) if precise else pair_payload(payload)
     info = _write_dltp(header, len(header), payload, out_path, source)
     return {**metadata, **info}
 
