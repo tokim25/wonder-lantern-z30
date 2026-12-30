@@ -20,7 +20,8 @@ Run A (menu Standard, e-VR on):
  5. (Standard (RS) was removed from the menu on 2026-11-14: rows are now
     0 Standard, 1 Enhanced, 2 Native crop, 3 OFF.) Standard at 50 mm and 200 mm,
     steady yaw + pitch: zoom 0.93, no shear, the gyro stays at 100 Hz.
- 6. No e-VR frames (out of movie live view): idle, gyro registers back to stock.
+ 6. A frame stamped after the IMU tick read its clock: keeps stabilizing. No e-VR
+    frames (out of movie live view): idle, gyro registers back to stock.
 Run B (fresh boot):
  7. Menu OFF at boot: the request is dropped, nothing starts, no I2C.
 Nothing touches the file system except A:\\WL-GYROZ.CFG (v51): read once when it
@@ -277,6 +278,15 @@ def main(eg_path, choice_fn):
     for n in range(2041, 2080): cam.vrmx(n); cam.imu_period(ms=10)
     assert len(cam.bad) == bad0, cam.bad[bad0:bad0 + 3]
     print('FIFO out of step by 2 bytes: flushed and resynced at once, stabilizing again')
+    # an e-VR frame that lands between the IMU task's clock read and its test of the last
+    # frame time (stamped later than that clock read): still running, no re-setup
+    x0, w0, regs = cam.per(), cam.gz['writes'], bytes(imu.r)
+    for n in range(2080, 2100):
+        cam.vrmx(n); cam.t[0] -= 10_300; cam.imu_period(ms=10)     # now = the frame's stamp - about 300 us
+        assert cam.per() == x0 == 10 and bytes(imu.r) == regs and cam.cell(ctx + 48), ('stopped by a frame during the tick', n)
+        cam.t[0] += 10_300
+    assert cam.gz['writes'] == w0, 'no idle save'
+    print('frame during an IMU tick: keeps stabilizing')
     # no e-VR frames (left movie live view): idle
     for _ in range(60): cam.imu_period(ms=10)
     assert all(imu.r[k] == v for k, v in STOCK_REGS.items()) and cam.per() == 50, 'idle without e-VR frames'

@@ -262,11 +262,12 @@ class AutoArmBuildRulesTest(unittest.TestCase):
     @unittest.skipUnless(SOURCE.is_file(), 'stock firmware not present')
     def test_full_without_auto_arm_is_unchanged(self):
         """auto-arm adds nothing to full: upstream e587d80 merged with PR 106 (6c0da3d), plus the soft focus
-        tag WSF1, the photo / movie fix in tracking3d/tracking.py and the photo LUT's CHROMA_PAIRS kernels."""
+        tag WSF1, the photo / movie fix in tracking3d/tracking.py, the photo LUT's CHROMA_PAIRS kernels and
+        two payload fixes: gyro e-VR (frame during an IMU tick) and skin softening (shot without a face)."""
         from z30_extensions.container import extract_eg
         from z30_extensions.build import build
         out, _ = build(extract_eg(SOURCE.read_bytes()), 'full')
-        self.assertEqual(hashlib.sha256(out).hexdigest()[:12], '859892d056cd')
+        self.assertEqual(hashlib.sha256(out).hexdigest()[:12], 'c1d3471b89df')
 
 
 if __name__ == '__main__':

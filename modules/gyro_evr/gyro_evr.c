@@ -560,7 +560,10 @@ static void imu_tick(uint32_t stock_result)
         goto out;
     }
     if (logging) { D.stock_run = 0; acc_update(); }
-    int need_evr = G.mode != M_OFF && P.t_evr != 0 && now - P.t_evr < EVR_GONE_US;
+    /* a frame can land after now was read, so its stamp can be later than now: that is
+     * running, not gone (the unsigned difference would wrap and stop the gyro) */
+    uint64_t t_evr = P.t_evr;
+    int need_evr = G.mode != M_OFF && t_evr != 0 && (now <= t_evr || now - t_evr < EVR_GONE_US);
     if (!need_evr && P.ctx) P.ctx->disp_zoom = 0;
     int active = need_evr || logging;
     if (!active) {

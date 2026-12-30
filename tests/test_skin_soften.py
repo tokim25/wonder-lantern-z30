@@ -2,13 +2,18 @@
 # Copyright (c) 2026 Wonder Lantern Z30 contributors
 # https://github.com/WonderLantern/wonder-lantern-z30
 """Skin softening of large faces: every face box finds a region, and the payload gives the host model's bytes."""
+import contextlib
+import io
+import os
 import random
+import runpy
 import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
 from z30_extensions.host import skin_soften as host
 
 try:
@@ -44,6 +49,19 @@ class SkinSoftenTest(unittest.TestCase):
                                                pool_limit=pool, count=False)
                     self.assertEqual(result, 1)
                     self.assertEqual(got, bytes(want))
+
+    @unittest.skipUnless(bench and (ROOT / 'Z_30_0120.bin').exists(), 'needs Z_30_0120.bin, unicorn and capstone')
+    def test_hook_in_a_built_image(self):
+        """The hook on a built image: faces, latch, previews, and that a shot without a face
+        does not get the last portrait's face area on its preview or second image."""
+        cwd = os.getcwd()
+        os.chdir(ROOT)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                runpy.run_path(str(ROOT / 'tools' / 'verify_skin_soften.py'))['main']()
+        finally:
+            os.chdir(cwd)
+        self.assertIn('leaves its preview and second image alone', out.getvalue())
 
 
 if __name__ == '__main__':

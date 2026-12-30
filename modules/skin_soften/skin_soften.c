@@ -660,6 +660,9 @@ __attribute__((section(".text.entry"))) u32 skin_soften(const struct call *c)
 
     u32 begin = MS_CLOCK;
     st[ST_CALLS] += 1u;
+    /* a new shot: forget the last one, or a shot without a face would hand the last
+     * portrait's boxes to its own preview and second image (the info block is reused) */
+    if (!preview && !secondary_full) st[ST_SHOT_CNT] = 0u;
     const volatile u8 *d = (const volatile u8 *)c->args[0];
     u32 result = R_DESCRIPTOR, par = 0u, done = 0u, changed = 0u;
     if (d) {

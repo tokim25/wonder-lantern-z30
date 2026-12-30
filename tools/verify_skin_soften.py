@@ -48,6 +48,7 @@ POOL_AVAIL = 0x100CC63C
 CACHE_CLEAN_INVALIDATE = 0x10204B7C
 CACHE_CLEAN = 0x10204B0C
 MS_CLOCK = 0xC18EB098
+SITE_SECOND = 0x100A6309
 
 
 class Harness:
@@ -309,6 +310,27 @@ def main():
     got = h.run_shot(src, w, ht, pitch)
     assert got == bytes(src), 'Stale latch should not soften'
     print('[PASS] Stale latch (> 2000 ms) safely ignored')
+
+    # 4b. A shot without a face forgets the shot before it: same info block, same size, so only the
+    # face count tells the preview (and the second full-size image) of a no-face shot from a portrait's
+    h.set_subjects(gw, gh, entries)
+    h.run_shot(src, w, ht, pitch)
+    portrait = h.run_shot(psrc, pw, ph, ppitch, site=0x100A6545)
+    assert portrait != bytes(psrc), 'the preview of the portrait is softened'
+    for name, setup in (('no face', lambda: h.set_subjects(gw, gh, [])),
+                        ('no pool', lambda: setattr(h, 'pool_avail_flag', False))):
+        h.set_subjects(gw, gh, entries)
+        h.run_shot(src, w, ht, pitch)
+        setup()
+        h.set_clock(40000)
+        assert h.run_shot(src, w, ht, pitch) == bytes(src), f'{name}: main image untouched'
+        h.pool_avail_flag = True
+        assert h.run_shot(psrc, pw, ph, ppitch, site=0x100A6545) == bytes(psrc), \
+            f'{name}: the preview got the last portrait\'s face'
+        assert h.run_shot(src, w, ht, pitch, site=SITE_SECOND, kind=0,
+                          second_p=Y_BASE + 0x100000) == bytes(src), \
+            f'{name}: the second image got the last portrait\'s face'
+    print('[PASS] A shot that softened nothing leaves its preview and second image alone')
 
     # 5. Safety rejections (R_POOL, R_TRANSLATION, R_MEMORY) & OFF fast-path
     h.set_subjects(gw, gh, entries)
