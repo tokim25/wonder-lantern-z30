@@ -26,6 +26,8 @@ BLOCKS = dict(sound_group=(117, 1), zebra=(118, 2), stamp=(126, 2), sound=(145, 
               star=(16, 3),
               # Pre-capture, Live Photo, subject shield, track recovery, AF jump confirm: row label and value.
               precap=(27, 2), live=(75, 2), shield=(180, 2), trkrec=(182, 2), jumpcf=(184, 2),
+              # Format protection (card/format_keep_ui.py): row label and value.
+              keep=(204, 2),
               # Tracking box (experimental auto-arm, photo/auto_arm_ui.py): row label and value.
               aarm=(202, 2),
               # i-menu page 2 extension items (photo/imenu_page2.py): one label each.

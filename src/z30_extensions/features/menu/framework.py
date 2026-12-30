@@ -29,8 +29,8 @@ CATEGORIES = (('photo', 'Photo', ('aspect', 'zebra', 'nef', 'isodbl', 'jumpcf', 
               ('video', 'Video', ('bitrate', 'gyro')),
               ('sound', None, ('sound',)),
               ('net', None, ('netpr',)),     # v96: network priority, always a root row
-              # The subject shield and track recovery are not tested on a camera yet, and full's focus page has no row left.
-              ('lab', 'Experimental', ('modules', 'mods', 'shield', 'trkrec')))
+              # The subject shield, track recovery and format protection are not tested on a camera yet, and full's focus page has no row left.
+              ('lab', 'Experimental', ('modules', 'mods', 'shield', 'trkrec', 'keep')))
 # Each category page keeps one page number and one title slot whatever the build holds.
 CATEGORY_PAGES = dict(photo=970, focus=971, video=972, lab=973, effects=985)
 CATEGORY_TITLE_SLOTS = dict(
@@ -148,7 +148,7 @@ def seed_record(plan, menu_object, callback, name):
         plan.edit(record, struct.pack('<I', callback | 1), name)
 
 
-def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=False, aspect=False, zebra=False, stamp=False, grain=False, plut=False, soft=False, skin=False, portrait=False, nef=False, gyro=False, trk3d=False, afcol=False, aftrk=False, aarm=False, flock=False, netpr=False, level=False, cdisp=False, rednight=False, star=False, isodbl=False, shield=False, trkrec=False, jumpcf=False, fnkey=False, imenu=False, wireless=False, aspect_trace=False, aspect_border=False, aspect_border_diagnostic=False, aspect_border_lease=False, aspect_mask=False, aspect_mask_trial=False, aspect_native_lv=False, precapture_probe=False, precapture=False, cmos_dump=False, cmos_trace=False, cmos_spi=False, cmos_window=False, live_photo=False, lut_sd=False, lut_cube_text=None, lut_size=17,
+def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=False, aspect=False, zebra=False, stamp=False, grain=False, plut=False, soft=False, skin=False, portrait=False, nef=False, gyro=False, trk3d=False, afcol=False, aftrk=False, aarm=False, flock=False, netpr=False, level=False, cdisp=False, rednight=False, star=False, isodbl=False, shield=False, trkrec=False, jumpcf=False, keep=False, fnkey=False, imenu=False, wireless=False, aspect_trace=False, aspect_border=False, aspect_border_diagnostic=False, aspect_border_lease=False, aspect_mask=False, aspect_mask_trial=False, aspect_native_lv=False, precapture_probe=False, precapture=False, cmos_dump=False, cmos_trace=False, cmos_spi=False, cmos_window=False, live_photo=False, lut_sd=False, lut_cube_text=None, lut_size=17,
         build_tag='dev', resident_id=None, feature_count=None, native_og=False, open_gate=False):
     if aarm and mods:
         raise ValueError('The tracking box and the card Mods page use the same page number: choose one')
@@ -231,7 +231,7 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
     if fnkey:
         sizes.update(ensure=sizes['ensure'] + 128, getter=sizes['getter'] + 64,
                      route=sizes['route'] + 64, action=sizes['action'] + 128)
-    for _ in filter(None, (precapture, live_photo, open_gate, shield, trkrec, jumpcf)):
+    for _ in filter(None, (precapture, live_photo, open_gate, shield, trkrec, jumpcf, keep)):
         sizes.update(ensure=sizes['ensure'] + 128, getter=sizes['getter'] + 64,
                      route=sizes['route'] + 64, action=sizes['action'] + 128)
     if imenu:
@@ -254,7 +254,7 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
                      render=sizes['render'] + 64)
     # Research builds keep their single-purpose page inside the custom menu only.
     present = {key for key, on in dict(modules=modules, mods=mods, bitrate=bitrate, aspect=aspect, zebra=zebra, fnkey=fnkey, stamp=stamp, grain=grain, plut=plut, plutst=plut, np3=plut, soft=soft, skin=skin,
-               portrait=portrait, nef=nef, gyro=gyro, trk3d=trk3d, afcol=afcol, aftrk=aftrk, aarm=aarm, flock=flock, netpr=netpr, level=level, cdisp=cdisp, rednight=rednight, star=star, isodbl=isodbl, shield=shield, trkrec=trkrec, jumpcf=jumpcf, precap=precapture, live=live_photo, og=open_gate, sound=sound).items() if on}
+               portrait=portrait, nef=nef, gyro=gyro, trk3d=trk3d, afcol=afcol, aftrk=aftrk, aarm=aarm, flock=flock, netpr=netpr, level=level, cdisp=cdisp, rednight=rednight, star=star, isodbl=isodbl, shield=shield, trkrec=trkrec, jumpcf=jumpcf, keep=keep, precap=precapture, live=live_photo, og=open_gate, sound=sound).items() if on}
     root_keys, categories = root_layout(present) if grouped else ([], [])
     card = bool(getattr(plan, 'card', False))
     status = None
@@ -484,6 +484,10 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
         # AF jump confirm (docs/af-jump-confirm.md): OFF / ON / Compare, in Photo (the focus page is full).
         from ..photo import af_jump_confirm_ui as ajc
         register('jumpcf', ajc, restore=('jumpcf_restore',))
+    if keep:
+        # Format protection (docs/format-keep.md): OFF / ON, an experimental row (alone: a root row).
+        from ..card import format_keep_ui as fku
+        register('keep', fku, restore=('keep_restore',))
     if flock:
         # Focus limit: a row of the focus category; the payload keeps its own file.
         from ..photo import focus_lock_ui as fl
