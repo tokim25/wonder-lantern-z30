@@ -1,6 +1,10 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 import base64
 import hashlib
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,7 +32,7 @@ class GuiHelperTests(unittest.TestCase):
         self.assertEqual(gui.selected_presets({'full': True, 'm900': True}), ['full'])
         self.assertEqual(gui.selected_presets({'full': True, 'date-stamp': True}), ['full'])
         self.assertEqual(gui.OPT_IN_PRESETS, ('liveview-dual', 'level-type-a', 'nef-uncompressed', 'nef-compressed',
-                                             'battery-percent', 'net-priority', 'af-priority', 'auto-arm'))
+                                             'battery-percent', 'net-priority', 'af-priority', 'subject-shield', 'track-recover', 'auto-arm'))
         self.assertEqual(gui.selected_presets({'full': True, 'portrait-ui': True}), ['full'])
         self.assertEqual(gui.selected_presets({'full': True, 'nef-menu': True}), ['full'])
         self.assertEqual(gui.selected_presets({'full': True, 'nef-compressed': True}), ['full', 'nef-compressed'])
@@ -268,15 +272,16 @@ class GuiHelperTests(unittest.TestCase):
             self.assertEqual(info['size'], 17)
             self.assertEqual(info['stem'], 'warm')
 
-            def fake_build_yf4(cube_path, out_path, title=None):
+            def fake_build_yf4(cube_path, out_path, title=None, *, precise):
                 out_path = Path(out_path)
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_bytes(b'ZYF4' + bytes(76))
                 return dict(source=str(cube_path), output=str(out_path), source_size=17,
                             bytes=67109376, payload_sha256='a' * 64, mipu=dict(flags=1))
 
-            with patch('z30_extensions.host.photo_lut.build_yf4_file', side_effect=fake_build_yf4):
+            with patch('z30_extensions.host.photo_lut.build_yf4_file', side_effect=fake_build_yf4) as convert:
                 r_lut = api.convert_lut(str(cube), str(card_dir), 2, title='Warm', overwrite=False)
+                self.assertFalse(convert.call_args.kwargs['precise'])
                 self.assertTrue(r_lut['ok'])
                 self.assertEqual(r_lut['rel'], 'Z30/LUT/LUT02.YF4')
                 self.assertTrue((card_dir / 'Z30' / 'LUT' / 'LUT02.YF4').is_file())
@@ -285,8 +290,26 @@ class GuiHelperTests(unittest.TestCase):
                 self.assertFalse(r_dup['ok'])
                 self.assertEqual(r_dup['key'], 'lut_exists')
                 # Allow overwrite when overwrite=True
-                r_ov = api.convert_lut(str(cube), str(card_dir), 2, title='Warm', overwrite=True)
+                r_ov = api.convert_lut(str(cube), str(card_dir), 2, title='Warm', overwrite=True, precise=True)
+                self.assertTrue(convert.call_args.kwargs['precise'])
                 self.assertTrue(r_ov['ok'])
+
+    @unittest.skipUnless(sys.platform == 'win32', 'drive letters')
+    def test_list_drives_skips_an_empty_card_reader(self):
+        import ctypes
+        from unittest.mock import MagicMock
+        roots = 'C:\\\0F:\\\0G:\\\0'
+        k32 = MagicMock()
+
+        def strings(size, buf):
+            buf[:len(roots)] = roots
+            return len(roots)
+        k32.GetLogicalDriveStringsW.side_effect = strings
+        k32.GetDriveTypeW.side_effect = lambda root: 3 if root == 'C:\\' else 2
+        k32.GetVolumeInformationW.side_effect = lambda root, *rest: root == 'G:\\'
+        with patch.object(ctypes, 'windll', SimpleNamespace(kernel32=k32)), \
+                patch.object(gui, '_drive_flags', return_value=dict(has_loader_info=False, has_z30=False, has_dcim=False)):
+            self.assertEqual([d['path'] for d in gui.list_drives()], ['G:\\'])
 
     def test_inspect_card_legacy_log_and_drive_flags(self):
         from z30_extensions import card
@@ -334,8 +357,9 @@ class GuiHelperTests(unittest.TestCase):
             api._base = root
             init = api.initial()
             self.assertEqual(len(init['builtin_luts']), 34)
+            self.assertTrue(init['lut_precise'])
 
-            def fake_build_from_text(cube_text, out_path, title=None, source='<cube>'):
+            def fake_build_from_text(cube_text, out_path, title=None, source='<cube>', *, precise):
                 size, _ = photo_lut.parse_cube_text(cube_text)
                 out_path = Path(out_path)
                 out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -346,15 +370,17 @@ class GuiHelperTests(unittest.TestCase):
                 return dict(source=source, output=str(out_path), source_size=size,
                             bytes=photo_lut.YF4_FILE_BYTES, payload_sha256='b' * 64, mipu=dict(flags=1))
 
-            with patch('z30_extensions.host.photo_lut.build_yf4_from_cube_text', side_effect=fake_build_from_text):
+            with patch('z30_extensions.host.photo_lut.build_dltp_from_cube_text', side_effect=fake_build_from_text) as convert:
                 r1 = api.convert_builtin_lut('fuji-nc', str(root), 1, overwrite=False)
+                self.assertFalse(convert.call_args.kwargs['precise'])
                 self.assertTrue(r1['ok'])
                 self.assertEqual(r1['rel'], 'Z30/LUT/LUT01.YF4')
                 self.assertEqual(r1['source_size'], 33)
                 self.assertEqual(r1['title'], 'Fuji Classic Neg')
 
                 # 32^3 built-in preset also converts cleanly
-                r2 = api.convert_builtin_lut('sony-fl-film', str(root), 16, overwrite=False)
+                r2 = api.convert_builtin_lut('sony-fl-film', str(root), 16, overwrite=False, precise=True)
+                self.assertTrue(convert.call_args.kwargs['precise'])
                 self.assertTrue(r2['ok'])
                 self.assertEqual(r2['rel'], 'Z30/LUT/LUT16.YF4')
                 self.assertEqual(r2['source_size'], 32)
@@ -367,6 +393,41 @@ class GuiHelperTests(unittest.TestCase):
                 # Invalid preset / slot
                 self.assertEqual(api.convert_builtin_lut('no-such-lut', str(root), 1)['key'], 'lut_failed')
                 self.assertEqual(api.convert_builtin_lut('fuji-nc', str(root), 17)['key'], 'lut_failed')
+
+    def test_fat32_pat_detection_and_inspection(self):
+        from z30_extensions import card
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'Z30').mkdir()
+            (root / card.PATCH_PATH).write_bytes(b'NEW_PATCH')
+
+            # FAT32 without WL.PAT -> fat32_pat_sync == 'missing'
+            with patch.object(card, 'volume_filesystem', return_value='FAT32'):
+                self.assertTrue(card.needs_fat32_pat(root))
+                outs = card.kit_outputs(root, patch_only=True)
+                self.assertIn(root / card.PAT_PATH, outs)
+                info = card.inspect_card_loader(root, None, include_luts=False)
+                self.assertTrue(info['is_fat32'])
+                self.assertEqual(info['fat32_pat_sync'], 'missing')
+                self.assertFalse(info['has_pat'])
+                self.assertTrue(info['has_patch'])
+
+                # Stale WL.PAT -> fat32_pat_sync == 'mismatch'
+                (root / card.PAT_PATH).write_bytes(b'OLD_PATCH')
+                info2 = card.inspect_card_loader(root, None, include_luts=False)
+                self.assertEqual(info2['fat32_pat_sync'], 'mismatch')
+
+                # Synced WL.PAT -> fat32_pat_sync == 'ok'
+                (root / card.PAT_PATH).write_bytes(b'NEW_PATCH')
+                info3 = card.inspect_card_loader(root, None, include_luts=False)
+                self.assertEqual(info3['fat32_pat_sync'], 'ok')
+                self.assertTrue(info3['has_pat'])
+
+            # exFAT with existing WL.PAT -> needs_fat32_pat stays True so updates stay synced
+            with patch.object(card, 'volume_filesystem', return_value='EXFAT'):
+                self.assertTrue(card.needs_fat32_pat(root))
+                (root / card.PAT_PATH).unlink()
+                self.assertFalse(card.needs_fat32_pat(root))
 
 
 if __name__ == '__main__':

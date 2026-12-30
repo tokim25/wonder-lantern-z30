@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 """Unicorn emulation tests for shutter sound WAV loading, D-cache coherency, and error isolation (issue #56)."""
 import sys
 import unittest
@@ -24,6 +27,11 @@ class ShutterSoundLoadTests(unittest.TestCase):
         from z30_extensions.container import extract_eg
         cls.stock = extract_eg(SOURCE.read_bytes())
         cls.image, cls.report = build(cls.stock, 'full', menu_tab=True)
+
+    def test_the_menu_opens_every_page_and_the_sound_page_works(self):
+        from verify_menu_categories import verify
+        cases = verify(self.stock, self.image, self.report)
+        self.assertIn(dict(save_error_is_reported=True), cases)
 
     def _fixture(self, files, **kwargs):
         from verify_sound_settings import Fixture

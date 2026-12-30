@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 """photo-lut: 16-slot header scan, custom names, instant MIPU preview and boot restore.
 
 Runs the assembled Photo LUT core + boot preview routine in Unicorn with the framework,
@@ -37,19 +40,19 @@ except ImportError:  # pragma: no cover
     Uc = None
 
 CORE = 0x20000000
-BOOT = 0x20002000
-HDR_BUF = 0x20003000
-MIPU = 0x20004000
-CACHE = 0x20005000
-STATE = 0x20007000
-OFF_STR = 0x20008000
-EMPTY_STR = 0x20008020
-FONT = 0x20009000
-HUD_STATE = 0x2000B000
-STOCK_SNAP = 0x2000C000
-BITMAP = 0x2000E000
-PALETTE = 0x20012000
-BANKS = 0x20012100
+BOOT = 0x20006000
+HDR_BUF = 0x20007000
+MIPU = 0x20008000
+CACHE = 0x20009000
+STATE = 0x2000B000
+OFF_STR = 0x2000C000
+EMPTY_STR = 0x2000C020
+FONT = 0x2000D000
+HUD_STATE = 0x2000F000
+STOCK_SNAP = 0x20010000
+BITMAP = 0x20012000
+PALETTE = 0x20016000
+BANKS = 0x20016100
 ENSURE, PLUT_GET = 0x20020000, 0x20020100
 STOP = 0x20030000
 STACK = 0x2003F000
@@ -57,7 +60,7 @@ STACK = 0x2003F000
 
 def header(magic=MIPU_MAGIC, title='', yf4_magic=YF4_MAGIC, tag=1):
     data = bytearray(YF4_HEADER_BYTES)
-    struct.pack_into('<4I', data, 0, yf4_magic, 1, YF4_HEADER_BYTES, 64 * 1024 * 1024)
+    struct.pack_into('<4I', data, 0, yf4_magic, pl.DLTP_VERSION, YF4_HEADER_BYTES, pl.DLTP_PAYLOAD_BYTES)
     if title:
         raw = title.encode('ascii')[:32]
         data[48:48 + len(raw)] = raw
@@ -69,11 +72,15 @@ def header(magic=MIPU_MAGIC, title='', yf4_magic=YF4_MAGIC, tag=1):
 
 @unittest.skipUnless(Uc, 'needs unicorn')
 class BootPreviewTest(unittest.TestCase):
-    def make_vm(self, state_ok, slot, files, short=False, pc_val=1, scan=False):
+    def make_vm(self, state_ok, slot, files, short=False, pc_val=1, scan=False, af_sleeps=0):
         uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
         uc.mem_map(0x10000000, 0x01000000)
         uc.mem_map(0x20000000, 0x40000)
         uc.mem_map(0xC1800000, 0x100000)
+        uc.mem_map(pl.AF_WORKING & ~0xFFFFF, 0x100000)
+        # af_sleeps: AF (half-press) runs for that many sleeps; -1 = all the time.
+        uc.mem_write(pl.AF_WORKING, struct.pack('<I', 1 if af_sleeps else 0))
+        af = [af_sleeps]
         core = pl.build_core(
             CORE, PLUT_GET, 0, BITMAP, PALETTE, BANKS, MIPU,
             CACHE, HDR_BUF, OFF_STR, EMPTY_STR, FONT, HUD_STATE,
@@ -124,6 +131,10 @@ class BootPreviewTest(unittest.TestCase):
                 ret(0)
             elif address == pl.RTOS_SLEEP:
                 calls.append(('sleep', r[0]))
+                if af[0] > 0:
+                    af[0] -= 1
+                    if af[0] == 0:
+                        u.mem_write(pl.AF_WORKING, struct.pack('<I', 0))
                 ret(0)
             elif address == pl.PROP_GET:
                 calls.append(('get', r[0]))
@@ -161,19 +172,17 @@ class BootPreviewTest(unittest.TestCase):
             self.assertEqual(self.call(uc, BOOT), 1)
             mipu = bytes(uc.mem_read(MIPU, MIPU_BLOCK_BYTES))
             self.assertEqual(mipu, hdr[MIPU_BLOCK_OFFSET:MIPU_BLOCK_OFFSET + MIPU_BLOCK_BYTES])
-            # Nudges Picture Control (0x0526) 1 -> 2 -> 1 so native LV rebuilds CMAT + TONE + Y2C.
-            self.assertIn(('get', pl.PICTURE_CONTROL_KEY), calls)
-            self.assertIn(('set', pl.PICTURE_CONTROL_KEY, 2), calls)
-            self.assertIn(('set', pl.PICTURE_CONTROL_KEY, 1), calls)
-        # When Picture Control is 3 (Vivid), nudges 3 -> 1 -> 3.
-        uc, calls = self.make_vm(True, 2, {'A:\\Z30\\LUT\\LUT02.YF4': header(tag=2)}, pc_val=3)
+            # Never calls PROP_SET or RTOS_SLEEP from the IMU task during boot on_load.
+            self.assertEqual([c for c in calls if c[0] in ('get', 'set', 'sleep')], [])
+
+    def test_boot_never_nudges_or_sleeps_even_while_af_runs(self):
+        # Even if AF is active right after power-on, boot loads the MIPU header and bumps
+        # SNAP_GEN without calling PROP_SET or sleeping on the IMU task.
+        path = 'A:\\Z30\\LUT\\LUT01.YF4'
+        uc, calls = self.make_vm(True, 1, {path: header(tag=1)}, af_sleeps=-1)
         self.assertEqual(self.call(uc, BOOT), 1)
         self.assertEqual(bytes(uc.mem_read(MIPU, 4)), struct.pack('<I', MIPU_MAGIC))
-        self.assertEqual([c for c in calls if c[0] in ('get', 'set')], [
-            ('get', pl.PICTURE_CONTROL_KEY),
-            ('set', pl.PICTURE_CONTROL_KEY, 1),
-            ('set', pl.PICTURE_CONTROL_KEY, 3),
-        ])
+        self.assertEqual([c for c in calls if c[0] in ('get', 'set', 'sleep')], [])
 
     def test_boot_fills_the_slot_cache_so_ui_lookups_never_open_files(self):
         # Card builds scan the 16 slot headers at load (loader task); afterwards the slot
@@ -196,8 +205,19 @@ class BootPreviewTest(unittest.TestCase):
         self.assertEqual(self.call(uc, CORE + pl.ENTRY_PREVIEW, STATE, 2, 1), 0)
         ptr = self.call(uc, CORE + pl.ENTRY_NAME, 2)
         self.assertEqual(bytes(uc.mem_read(ptr, 8)).split(b'\0')[0], b'(Empty)')
-        self.assertEqual(self.call(uc, CORE + pl.ENTRY_NEXT, 0, 1), 1)
+        self.assertEqual(self.call(uc, CORE + pl.ENTRY_NEXT, 0, 1), 0)  # no selectable slot before scan
         self.assertEqual([c for c in calls if c[0] == 'open'], [])
+
+    def test_broken_slot_does_not_replace_current_preview(self):
+        bad = bytearray(header(tag=2))
+        struct.pack_into('<I', bad, 4, 4)
+        files = {'A:\\Z30\\LUT\\LUT01.YF4': header(), 'A:\\Z30\\LUT\\LUT02.YF4': bytes(bad)}
+        uc, calls = self.make_vm(True, 1, files, scan=True)
+        self.call(uc, BOOT)
+        previous = bytes(uc.mem_read(MIPU, MIPU_BLOCK_BYTES))
+        self.assertEqual(self.call(uc, CORE + pl.ENTRY_NEXT, 1, 1), 0)
+        self.assertEqual(self.call(uc, CORE + pl.ENTRY_PREVIEW, STATE, 2, 1), 0)
+        self.assertEqual(bytes(uc.mem_read(MIPU, MIPU_BLOCK_BYTES)), previous)
 
     def test_custom_names_step_skip_empty_and_instant_off_clear(self):
         files = {
@@ -558,6 +578,43 @@ class BootPreviewTest(unittest.TestCase):
         for bank in (0, 1):
             self.assertEqual(hsl_writes[bank + 0][0], exp_a)
             self.assertEqual(hsl_writes[bank + 2][0], exp_b)
+
+    def test_boot_nudge_tick_waits_for_settle_and_nudges_once(self):
+        uc, calls = self.make_vm(True, 1, {'A:\\Z30\\LUT\\LUT01.YF4': header(tag=1)}, pc_val=1)
+        done_addr = 0x20013000
+        nudge_addr = 0x20013100
+        uc.mem_write(done_addr, b'\0' * 4)
+        uc.mem_write(nudge_addr, assemble(
+            pl._boot_nudge_tick_asm(MIPU, STOCK_SNAP, done_addr), nudge_addr, pl.BOOT_NUDGE_BYTES))
+
+        # Populate mipu_buf via on_load (must NOT call PROP_SET during on_load)
+        self.assertEqual(self.call(uc, BOOT), 1)
+        self.assertFalse([c for c in calls if c[0] == 'set'])
+
+        # Before BOOT_NUDGE_AFTER_MS -> does nothing, done stays 0
+        uc.mem_write(pl.MS_CLOCK, struct.pack('<I', 500))
+        self.call(uc, nudge_addr)
+        self.assertFalse([c for c in calls if c[0] == 'set'])
+        self.assertEqual(struct.unpack('<I', bytes(uc.mem_read(done_addr, 4)))[0], 0)
+
+        # Past BOOT_NUDGE_AFTER_MS while AF is working -> waits
+        uc.mem_write(pl.MS_CLOCK, struct.pack('<I', 2500))
+        uc.mem_write(pl.AF_WORKING, struct.pack('<I', 1))
+        self.call(uc, nudge_addr)
+        self.assertFalse([c for c in calls if c[0] == 'set'])
+        self.assertEqual(struct.unpack('<I', bytes(uc.mem_read(done_addr, 4)))[0], 0)
+
+        # AF idle, live view settled, SNAP_FLAGS==0 -> nudges Picture Control once and marks done=1
+        uc.mem_write(pl.AF_WORKING, struct.pack('<I', 0))
+        self.call(uc, nudge_addr)
+        sets = [c for c in calls if c[0] == 'set']
+        self.assertEqual(sets, [('set', pl.PICTURE_CONTROL_KEY, 2), ('set', pl.PICTURE_CONTROL_KEY, 1)])
+        self.assertEqual(struct.unpack('<I', bytes(uc.mem_read(done_addr, 4)))[0], 1)
+
+        # Second call -> no-op (no extra PROP_SET)
+        calls.clear()
+        self.call(uc, nudge_addr)
+        self.assertEqual(calls, [])
 
 
 if __name__ == '__main__':

@@ -1,12 +1,19 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 """The builder window (pywebview page in page.html).
 
 Never connects to a camera; writes only the folder or SD card the user picks.
 Builds run in a worker process on the version of the firmware code chosen on
 the page (normally the newest release tag, downloaded from GitHub or a China
 Mainland mirror); see repo.py and worker.py."""
+import base64
 import json
 import locale
 import os
+import platform
+import shutil
+import ssl
 import subprocess
 import sys
 import threading
@@ -15,13 +22,17 @@ import webbrowser
 from importlib.resources import files
 from pathlib import Path
 
-from . import PROTOCOL, repo
+from . import PROTOCOL, macos, repo
 
 PAGE = 'page.html'
+SAMPLES = ('temple', 'flower')            # samples/NAME.jpg, credits in THIRD_PARTY_NOTICES.md
 SOURCE_NAME = 'Z_30_0120.bin'
-BUILDER_VERSION_FILE = 'builder_version.txt'
+BUILDER_VERSION_FILE = 'builder_version.txt'    # the builder's own version (wl_builder.VERSION, builder-vX.Y.Z)
+CODE_VERSION_FILE = 'code_version.txt'          # the firmware code bundled with it (vX.Y.Z or a commit)
 WORKER_FLAG = '--wl-worker'
 WORKER_START_TIMEOUT = 120
+FAT_FILESYSTEMS = frozenset({'FAT', 'FAT12', 'FAT16', 'FAT32', 'VFAT', 'MSDOS'})
+SYSTEM_CA_BUNDLE = '/etc/ssl/cert.pem'   # the system trust store on macOS
 
 
 # ---------------------------------------------------------------- settings
@@ -49,11 +60,23 @@ def write_settings(**updates):
         pass
 
 
-def builder_version():
+def _stamp(name):
     try:
-        return files('wl_builder').joinpath(BUILDER_VERSION_FILE).read_text(encoding='utf-8').strip() or 'dev'
+        return files('wl_builder').joinpath(name).read_text(encoding='utf-8').strip()
     except OSError:
-        return 'dev'
+        return ''
+
+
+def builder_version():
+    """The builder program's own version (X.Y.Z, released as builder-vX.Y.Z); 'dev' from source."""
+    return _stamp(BUILDER_VERSION_FILE) or 'dev'
+
+
+def bundled_code_version():
+    """Version of the z30_extensions packed into this program ('' from source).
+
+    It is unrelated to builder_version(): one builder builds every firmware release."""
+    return _stamp(CODE_VERSION_FILE)
 
 
 def frozen():
@@ -101,7 +124,15 @@ def app_folder():
         bundle = next((p for p in folder.parents if p.suffix == '.app'), None)
         if bundle:
             folder = bundle.parent
-    return folder if _writable(folder / 'output') else Path.home() / 'WonderLanternZ30'
+    if _writable(folder / 'output'):
+        return folder
+    # The worker process starts with this folder as its working directory, so it has to exist.
+    fallback = Path.home() / 'WonderLanternZ30'
+    try:
+        fallback.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return Path.home()
+    return fallback
 
 
 def bundled_src():
@@ -235,32 +266,157 @@ class Worker:
                 pass
 
 
+# ---------------------------------------------------------------- FAT32 helper (also covers older workers)
+
+def _volume_filesystem(path):
+    """Normalized uppercase filesystem name for PATH (e.g. 'FAT32', 'EXFAT', 'NTFS'), or ''."""
+    try:
+        target = Path(path).resolve()
+        while not target.exists() and target != target.parent:
+            target = target.parent
+    except OSError:
+        return ''
+    if sys.platform == 'win32':
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        root_buf = ctypes.create_unicode_buffer(261)
+        root = root_buf.value if k32.GetVolumePathNameW(str(target), root_buf, len(root_buf)) else target.anchor
+        if not root:
+            return ''
+        fs_buf = ctypes.create_unicode_buffer(64)
+        if k32.GetVolumeInformationW(root, None, 0, None, None, None, fs_buf, len(fs_buf)):
+            return fs_buf.value.strip().upper()
+        return ''
+    if sys.platform == 'darwin':
+        try:
+            out = subprocess.run(['/sbin/mount'], capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ''
+        target_str = str(target)
+        best_len, best_fs = -1, ''
+        for line in out.splitlines():
+            if ' on ' not in line or ' (' not in line:
+                continue
+            rest = line.split(' on ', 1)[1]
+            mp, _, tail = rest.rpartition(' (')
+            fstype = tail.split(',', 1)[0].rstrip(')').strip().upper()
+            if (target_str == mp or target_str.startswith(mp.rstrip('/') + '/')) and len(mp) > best_len:
+                best_len, best_fs = len(mp), fstype
+        return best_fs
+    try:
+        mounts = Path('/proc/mounts').read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return ''
+    target_str = str(target)
+    best_len, best_fs = -1, ''
+    for line in mounts.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mp = parts[1].replace('\\040', ' ')
+        fstype = parts[2].strip().upper()
+        if (target_str == mp or target_str.startswith(mp.rstrip('/') + '/')) and len(mp) > best_len:
+            best_len, best_fs = len(mp), fstype
+    return best_fs
+
+
+def _sync_fat32_pat(folder, result):
+    """Ensure Z30/WL.PAT is written/updated on FAT32 volumes (or if it already exists),
+    even when the build ran in an older downloaded z30_extensions worker (issue #78)."""
+    if not folder:
+        return result
+    root = Path(folder)
+    patch_file = root / 'Z30' / 'WL.PATCH'
+    pat_file = root / 'Z30' / 'WL.PAT'
+    if not patch_file.is_file():
+        return result
+    fs = _volume_filesystem(root)
+    need_pat = (fs in FAT_FILESYSTEMS) or pat_file.is_file()
+    if not need_pat:
+        return result
+    try:
+        data = patch_file.read_bytes()
+        if not pat_file.is_file() or pat_file.stat().st_size != len(data) or pat_file.read_bytes() != data:
+            pat_file.write_bytes(data)
+    except OSError:
+        return result
+    files_list = list(result.get('files') or [])
+    pat_str = str(pat_file)
+    if pat_str not in files_list:
+        files_list.append(pat_str)
+    result['files'] = files_list
+    result['pat'] = pat_str
+    result['fat32_compat'] = True
+    if fs and not result.get('filesystem'):
+        result['filesystem'] = fs
+    return result
+
+
 # ---------------------------------------------------------------- builder self-update
 
 def _platform_token():
     return 'windows' if sys.platform == 'win32' else 'macos' if sys.platform == 'darwin' else 'linux'
 
 
-def check_builder_update(mirrors, current):
-    data, used = repo.fetch(f'{repo.API}/releases/latest', mirrors)
-    rel = json.loads(data.decode('utf-8'))
-    tag = (rel.get('tag_name') or '').strip()
-    html_url = rel.get('html_url') or f'{repo.GITHUB}/releases/latest'
-    asset = next((a for a in rel.get('assets') or [] if _platform_token() in (a.get('name') or '').lower()), None)
-    url = (asset or {}).get('browser_download_url') or html_url
-    latest, mine = repo.release_key(tag), repo.release_key(current)
+def _platform_asset_name():
+    tok = _platform_token()
+    arch = {'amd64': 'x64', 'x86_64': 'x64', 'arm64': 'arm64', 'aarch64': 'arm64'}.get(
+        platform.machine().lower(), 'x64')
+    if tok == 'windows':
+        return f'WonderLanternZ30-windows-{arch}.zip'
+    if tok == 'macos':
+        return f'WonderLanternZ30-macos-{arch}.zip'
+    return f'WonderLanternZ30-linux-{arch}.tar.gz'
+
+
+def _builder_update_result(tag, url, current, mirrors, used):
+    latest, mine = repo.builder_key(tag), repo.builder_key(current)
     if not latest or current == 'dev':
-        newer = False                       # running from source: git pull instead
+        newer = False                       # no builder release yet, or running from source
     elif mine is None:
-        newer = True                        # a commit build: any release is worth a look
+        newer = True                        # a local build (X.Y.Z+commit): any release is worth a look
     else:
         newer = mine < latest
     prefix = next((p for m, p in mirrors if m == used), '')
+    if not prefix:
+        prefix = next((p for _, p in mirrors if p), '')
     return dict(ok=True, latest=tag, current=current, newer=newer, url=url,
                 mirror_url=(prefix + url) if prefix and url.startswith('https://github.com/') else url)
 
 
+def check_builder_update(mirrors, current):
+    """Whether a newer builder has been released.
+
+    Only published GitHub Releases of the builder (builder-vX.Y.Z) count: firmware releases
+    (vX.Y.Z) and bare tags never ask for a new builder. A firmware version that needs a newer
+    builder says so itself (z30_extensions.gui.MIN_BUILDER > PROTOCOL: 'need_new_builder')."""
+    tag, used = repo.latest_builder_release(mirrors)
+    if not tag:
+        return dict(ok=True, latest='', current=current, newer=False, url='', mirror_url='')
+    url = f'{repo.GITHUB}/releases/download/{tag}/{_platform_asset_name()}'
+    return _builder_update_result(tag, url, current, mirrors, used)
+
+
 # ---------------------------------------------------------------- page API
+
+def has_media(root):
+    """Whether the drive ROOT holds a card. Windows keeps a card reader's letter while it is empty;
+    firmware versions up to v0.8.3 list those letters too, so the window checks them itself."""
+    if sys.platform != 'win32':
+        return True
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    old = ctypes.c_uint()
+    k32.SetThreadErrorMode(1, ctypes.byref(old))        # no "insert a disk" message box
+    try:
+        return bool(k32.GetVolumeInformationW(str(root), None, 0, None, None, None, None, 0))
+    finally:
+        k32.SetThreadErrorMode(old, None)
+
+
+def _with_media(drives):
+    return [d for d in drives if has_media(d['path'])]
+
 
 class Api:
     """Methods the page calls through window.pywebview.api; each runs on its own thread."""
@@ -269,31 +425,46 @@ class Api:
         self._base = app_folder()
         self._window = None
         self._lang = ui_language()
+        self._cards = macos.CardAccess() if sys.platform == 'darwin' else None
         self._lock = threading.Lock()
         self._worker = None
-        self._refs = None             # last summarize_refs() result
+        cached = repo.load_refs_cache()
+        self._refs = cached['refs'] if cached else None
+        self._refs_fetched = cached['fetched'] if cached else 0.0
+        self._refs_mirror = cached['mirror'] if cached else ''
+        self._online = False
         self._job = 0
         self._status = dict(state='idle')
         self._cancel = False
+        self._speed = repo.SpeedTest()
 
     # -- settings and mirrors
     def _settings(self):
         s = read_settings()
         mirror = s.get('mirror') if s.get('mirror') in repo.MIRROR_IDS else 'auto'
-        return dict(mirror=mirror, custom_prefix=s.get('custom_prefix', ''), advanced=bool(s.get('advanced')),
-                    last_mirror=s.get('last_mirror', ''))
+        return dict(mirror=mirror, custom_prefix=s.get('custom_prefix', ''), advanced=bool(s.get('advanced')))
 
-    def _mirrors(self):
+    def _mirrors(self, large=False):
+        """The sources to try, best first. 'auto' waits for the speed test: for LARGE downloads until
+        it is done, for small requests only until a source answered."""
         s = self._settings()
-        return repo.candidates(s['mirror'], s['custom_prefix'], self._lang == 'zh', s['last_mirror'] or None)
+        speeds = self._speed.costs(measured=large) if s['mirror'] == 'auto' else None
+        return repo.candidates(s['mirror'], s['custom_prefix'], self._lang == 'zh', speeds)
 
-    def _note_mirror(self, mid):
-        if mid and mid not in ('cache', 'custom'):
-            write_settings(last_mirror=mid)
+    def speed_state(self):
+        return self._speed.state()
+
+    def speed_test(self):
+        """Measure every source now (the button in the settings); poll speed_state()."""
+        self._speed.start(everything=True)
+        return self._speed.state()
 
     def boot(self):
         s = self._settings()
-        return dict(language=self._lang, builder=builder_version(), settings=s, frozen=frozen(),
+        if s['mirror'] == 'auto':
+            self._speed.start()
+        return dict(language=self._lang, builder=builder_version(), code=bundled_code_version(),
+                    settings=s, frozen=frozen(),
                     mirrors=[dict(id=m['id'], name=m['name']) for m in repo.MIRRORS],
                     selection=read_settings().get('selection'))
 
@@ -309,28 +480,43 @@ class Api:
         if 'language' in updates and updates['language'] in ('zh', 'en'):
             self._lang = updates['language']
         write_settings(**clean)
+        if clean.get('mirror') == 'auto':
+            self._speed.start()
         return self._settings()
 
     # -- versions
     def versions(self, refresh=True):
-        """Releases, tags and branches of the repository plus downloaded and bundled versions."""
-        error, used = '', ''
-        if refresh or self._refs is None:
+        """Releases, tags and branches of the repository plus downloaded and bundled versions.
+
+        When REFRESH is False, returns immediately using cached refs and local/downloaded
+        versions with zero network traffic so startup never blocks."""
+        error, used = '', self._refs_mirror
+        if refresh:
             try:
                 self._refs, used = repo.list_refs(self._mirrors())
-                self._note_mirror(used)
+                self._refs_fetched = time.time()
+                self._refs_mirror = used
+                self._online = True
+                repo.save_refs_cache(self._refs, used)
             except OSError as exc:
+                self._online = False
                 error = str(exc)
         refs = self._refs or dict(releases=[], tags=[], branches=[])
         have = {m['sha']: m for m in repo.list_cached()}
         for group in refs.values():
             for item in group:
                 item['cached'] = item['sha'] in have
-        return dict(online=self._refs is not None, error=error, mirror=used,
-                    latest=refs['releases'][0] if refs['releases'] else None,
+        stale = (not self._refs_fetched) or ((time.time() - self._refs_fetched) > repo.REFS_CACHE_TTL)
+        builtin_label = (bundled_code_version() or builder_version()) if frozen() else 'local'
+        latest = refs['releases'][0] if refs['releases'] else None
+        builtin_key = repo.release_key(bundled_code_version()) if frozen() else None
+        latest_key = repo.release_key(latest['name']) if latest else None
+        return dict(online=self._online, error=error, mirror=used,
+                    checked_at=self._refs_fetched, stale=stale,
+                    latest=latest,
                     releases=refs['releases'], tags=refs['tags'], branches=refs['branches'],
                     downloaded=list(have.values()),
-                    builtin=dict(label=builder_version() if frozen() else 'local'))
+                    builtin=dict(label=builtin_label, is_latest=bool(builtin_key and latest_key and builtin_key >= latest_key)))
 
     def commits(self, branch='main'):
         try:
@@ -348,11 +534,17 @@ class Api:
         if self._settings()['advanced']:
             return None if kind in ('release', 'tag', 'branch', 'commit', 'builtin', 'local') else 'bad_version'
         releases = (self._refs or {}).get('releases') or []
-        if releases:
+        if self._online and releases:
             latest = releases[0]
-            ok = kind == 'release' and sel.get('sha') == latest['sha']
-            return None if ok else 'only_latest'
-        # Offline: the newest downloaded release, or the version inside this program.
+            if kind == 'release' and sel.get('sha') == latest['sha']:
+                return None
+            # The bundled code is allowed when it is already up to date with the latest release.
+            mine_key = repo.release_key(bundled_code_version())
+            latest_key = repo.release_key(latest['name'])
+            if kind == 'builtin' and mine_key is not None and latest_key is not None and mine_key >= latest_key:
+                return None
+            return 'only_latest'
+        # Offline or instant local startup: the newest downloaded release, or the version inside this program.
         if kind == 'builtin':
             return None
         cached = sorted((m for m in repo.list_cached() if repo.release_key(m.get('label', ''))),
@@ -387,7 +579,7 @@ class Api:
         label = sel.get('name') or ''
         try:
             if kind == 'builtin':
-                src, label = bundled_src(), ('' if not frozen() else builder_version())
+                src, label = bundled_src(), (bundled_code_version() if frozen() else '')
             elif kind == 'local':
                 src = self._local_src(sel.get('path', ''))
                 label = ''
@@ -401,9 +593,8 @@ class Api:
 
                     def progress(done, total, mid):
                         self._set_status(job, state='downloading', sel=sel, done=done, total=total, mirror=mid)
-                    src, used = repo.download(sha, label, self._mirrors(), progress=progress,
+                    src, _ = repo.download(sha, label, self._mirrors(large=True), progress=progress,
                                               cancelled=lambda: self._cancel or job != self._job)
-                    self._note_mirror(used)
             self._set_status(job, state='starting', sel=sel)
             worker = Worker(src, label, self._base)
             if worker.info.get('min_builder', 1) > PROTOCOL:
@@ -440,15 +631,51 @@ class Api:
         with self._lock:
             return dict(self._status)
 
-    def call(self, method, args=None):
+    def call(self, method, args=None, request_access=False):
         """Forward METHOD of z30_extensions.gui.Api to the loaded version."""
+        if method.startswith('_'):
+            return dict(ok=False, key='failed', _error=True)
         worker = self._worker
         if not worker or not worker.alive():
             return dict(ok=False, key='no_version', _error=True)
+        args = list(args or [])
+        index = macos.FOLDERS.get(method) if self._cards else None
+        path = macos.volume_path(args[index]) if index is not None and index < len(args) else None
         try:
-            return worker.call(method, args or [])
+            if path:
+                problem = self._cards.prepare(path, worker, self._lang, writing=method in macos.OUTPUTS,
+                                              request_access=request_access)
+                if problem:
+                    return problem
+                # Older downloaded backends strip whitespace. Protect a trailing
+                # space in a volume label (e.g. "NIKON Z 30 ") with a separator.
+                args[index] = str(path) + '/'
+            res = worker.call(method, args)
         except WorkerError as exc:
-            return dict(ok=False, key='failed', detail=str(exc), _error=True)
+            res = dict(ok=False, key='failed', detail=str(exc), _error=True)
+        if path:
+            res = self._cards.check_result(path, res)
+        if method == 'list_drives' and isinstance(res, list):
+            res = _with_media(res)
+        elif method == 'initial' and isinstance(res, dict) and isinstance(res.get('drives'), list):
+            res['drives'] = _with_media(res['drives'])
+        if self._cards and method == 'list_drives' and isinstance(res, list):
+            self._cards.forget_missing(res)
+        if method == 'build' and isinstance(res, dict) and res.get('ok') and res.get('kind') == 'patch':
+            folder = res.get('folder') or (args[3] if len(args) > 3 else '')
+            _sync_fat32_pat(folder, res)
+        return res
+
+    def sample_images(self):
+        """The bundled photos of the effect preview, as data URLs (the page has no base URL to load from)."""
+        found = []
+        for name in SAMPLES:
+            try:
+                data = files('wl_builder').joinpath('samples', f'{name}.jpg').read_bytes()
+            except OSError:
+                continue
+            found.append(dict(id=name, url='data:image/jpeg;base64,' + base64.b64encode(data).decode('ascii')))
+        return found
 
     # -- dialogs and the desktop
     def choose_source(self):
@@ -464,13 +691,25 @@ class Api:
             start = start.parent
         picked = self._window.create_file_dialog(webview.FileDialog.FOLDER,
                                                  directory=str(start if start.is_dir() else self._base))
+        if picked and self._cards:
+            self._cards.remember(picked[0])
         return picked[0] if picked else None
 
     def choose_cube(self):
         import webview
-        picked = self._window.create_file_dialog(webview.FileDialog.OPEN, directory=str(self._base),
-                                                 file_types=('3D LUT (*.cube;*.CUBE)', 'All files (*.*)'))
+        picked = self._window.create_file_dialog(
+            webview.FileDialog.OPEN, directory=str(self._base),
+            file_types=('3D LUT (*.cube;*.CUBE)', 'All files (*.*)'),
+        )
         return picked[0] if picked else None
+
+    def choose_np3(self):
+        import webview
+        picked = self._window.create_file_dialog(
+            webview.FileDialog.OPEN, directory=str(self._base), allow_multiple=True,
+            file_types=('Nikon NP3 (*.np3;*.NP3)', 'All files (*.*)'),
+        )
+        return list(picked) if picked else []
 
     def open_folder(self, folder):
         if not folder:
@@ -498,6 +737,28 @@ class Api:
         worker, self._worker = self._worker, None
         if worker:
             worker.close()
+
+
+def _ensure_ca_bundle():
+    """Make HTTPS work when the packaged program trusts no root certificate.
+
+    The OpenSSL bundled with the program looks for root certificates in the Python it
+    was built with (.../Python.framework/Versions/x/etc/openssl/cert.pem), a folder that
+    does not exist on the user's computer; the program package carries no certificate
+    file either. Every HTTPS request then fails with CERTIFICATE_VERIFY_FAILED, the
+    version list stays empty and the builder only offers the code built into it.
+    OpenSSL reads SSL_CERT_FILE when a connection context is created, so pointing it at
+    the system bundle before the first request is enough. A setting made by the user is
+    kept, and an interpreter that already has certificates is left alone."""
+    if os.environ.get('SSL_CERT_FILE'):
+        return
+    try:
+        if ssl.create_default_context().cert_store_stats()['x509_ca']:
+            return
+    except (OSError, ssl.SSLError):
+        pass
+    if Path(SYSTEM_CA_BUNDLE).is_file():
+        os.environ['SSL_CERT_FILE'] = SYSTEM_CA_BUNDLE
 
 
 def _unblock_windows_dlls(base=None):
@@ -542,6 +803,7 @@ def selftest(source, folder):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    _ensure_ca_bundle()
     if argv[:1] == [WORKER_FLAG]:
         from . import worker
         return worker.main()
@@ -552,7 +814,7 @@ def main(argv=None):
     api = Api()
     page = files('wl_builder').joinpath(PAGE).read_text(encoding='utf-8')
     title = 'Wonder Lantern Z30 构建器' if api._lang == 'zh' else 'Wonder Lantern Z30 Builder'
-    api._window = webview.create_window(title, html=page, js_api=api, width=1000, height=760, min_size=(820, 600))
+    api._window = webview.create_window(title, html=page, js_api=api, width=1100, height=800, min_size=(820, 600))
     frozen_linux = frozen() and sys.platform.startswith('linux')
     try:
         webview.start(gui='qt' if frozen_linux else None)

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 """Draw the i-menu item icons for imenu-page2's extension items.
 
 The stock i-menu / f1 item icons (image table 0x10E41BFC) are 8-bit grey PNGs
@@ -18,10 +21,10 @@ from PIL import Image, ImageDraw, ImageFont
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'src/z30_extensions/platform'
 W, H, S = 72, 36, 8
-ITEMS = ('aspect', 'grain', 'plut', 'stamp', 'soft', 'skin')
+ITEMS = ('aspect', 'grain', 'plut', 'stamp', 'soft', 'skin', 'np3')
 # Photo aspect, one per profile (aspect/ui.py NAMES): the frame in that ratio and its label.
 # Film grain: its styles (host/film_grain.py STYLES; the strength is not shown). Photo LUT:
-# OFF and its four slots.
+# OFF and its slots; Cloud Color (np3) has the same values with its own symbol.
 GRAINS = ('OFF', 'FUJI', 'HP5')
 LUTS = ('OFF', *(str(k) for k in range(1, 17)))
 SOFTS = ('OFF', 'W1', 'W2', 'W3', 'B1', 'B2', 'B3')
@@ -33,7 +36,7 @@ STAMPS = ('OFF', 'YMD', 'YMDhm', 'MDY', 'DMY', 'Dhm')
 STAMP_COLORS = ('ORG', 'RED', 'YEL', 'WHT')
 ASPECTS = (('OFF', 3 / 2), ('4:3', 4 / 3), ('5:4', 5 / 4), ('2:1', 2), ('2.35', 2.35), ('2.39', 2.39), ('XPAN', 65 / 24))
 CW, CH = 88, 32
-TEXT = dict(grain='GRAIN', plut='LUT', stamp='DATE', soft='SOFT', skin='SKIN')
+TEXT = dict(grain='GRAIN', plut='LUT', stamp='DATE', soft='SOFT', skin='SKIN', np3='CLOUD')
 
 
 def font(size):
@@ -159,6 +162,36 @@ def lut_symbol(d):
         d.rectangle((1 * S + o, 4 * S + o, 19 * S + o, 18 * S + o), outline=255, width=2 * S)
 
 
+def cloud_symbol(d):
+    """A cloud outline: Cloud Color (the union of its puffs, then the same shrunk in black)."""
+    for inset, fill in ((0, 255), (5 * S // 2, 0)):
+        for cx, cy, radius in ((8, 19, 7), (16, 13, 9), (24, 19, 7)):
+            q = radius * S - inset
+            d.ellipse((cx * S - q, cy * S - q, cx * S + q, cy * S + q), fill=fill)
+        d.rectangle((8 * S, 16 * S, 24 * S, 26 * S - inset), fill=fill)
+
+
+def draw_dial_plut(label):
+    """64x32 Fn+dial horizontal strip tile matching Nikon's Picture Control tiles (64x32 MASK)."""
+    dw, dh = 64, 32
+    big = Image.new('L', (dw * S, dh * S), 0)
+    d = ImageDraw.Draw(big)
+    for k in range(3):
+        o = k * 4 * S
+        d.rectangle((1 * S + o, 4 * S + o, 17 * S + o, 18 * S + o), outline=255, width=2 * S)
+    size = 28 * S
+    f = font(size)
+    box = d.textbbox((0, 0), label, font=f)
+    while box[3] - box[1] > 24 * S or box[2] - box[0] > (dw - 31) * S:
+        size -= S
+        f = font(size)
+        box = d.textbbox((0, 0), label, font=f)
+    tx = 29 * S + ((dw - 30) * S - (box[2] - box[0])) // 2 - box[0]
+    ty = (dh * S - (box[3] - box[1])) // 2 - box[1]
+    d.text((tx, ty), label, font=f, fill=255)
+    return big.resize((dw, dh), Image.LANCZOS)
+
+
 def soft_symbol(d):
     """Concentric glowing halo circles representing soft focus mist."""
     cx, cy = 16 * S, 16 * S
@@ -201,6 +234,7 @@ def main():
     icons.update({f'aspect_{n}': draw_aspect(label, ratio) for n, (label, ratio) in enumerate(ASPECTS)})
     icons.update({f'grain_{n}': draw_labelled(grain_symbol, label) for n, label in enumerate(GRAINS)})
     icons.update({f'plut_{n}': draw_labelled(lut_symbol, label) for n, label in enumerate(LUTS)})
+    icons.update({f'np3_{n}': draw_labelled(cloud_symbol, label) for n, label in enumerate(LUTS)})
     icons.update({f'soft_{n}': draw_labelled(soft_symbol, label) for n, label in enumerate(SOFTS)})
     icons.update({f'skin_{n}': draw_labelled(skin_symbol, label) for n, label in enumerate(SKINS)})
     icons.update({f'stamp_{n}': draw_labelled(stamp_symbol, label) for n, label in enumerate(STAMPS)})
@@ -210,11 +244,17 @@ def main():
     icons.update({f'soft_st_{n}': draw_labelled(soft_symbol, label) for n, label in enumerate(('OFF', 'W', 'B'))})
     icons.update({f'soft_lv_{n}': draw_badge(label) for n, label in enumerate(('L', 'M', 'S'))})
     icons.update({f'plut_str_{n}': draw_badge(label) for n, label in enumerate(('100%', '75%', '50%', '25%'))})
+    dial_plut = {n: draw_dial_plut('OFF' if n == 0 else f'{n:02d}') for n in range(17)}
     for item, image in icons.items():
         out = io.BytesIO()
         image.save(out, 'PNG', optimize=True)
         (OUT / f'imenu_icon_{item}.png').write_bytes(out.getvalue())
         print(f'imenu_icon_{item}.png {len(out.getvalue())} bytes')
+    for n, image in dial_plut.items():
+        out = io.BytesIO()
+        image.save(out, 'PNG', optimize=True)
+        (OUT / f'dial_icon_plut_{n}.png').write_bytes(out.getvalue())
+        print(f'dial_icon_plut_{n}.png {len(out.getvalue())} bytes')
     if a.preview:
         sheet = Image.new('L', (sum(i.width + 8 for i in icons.values()), H), 40)
         x = 0

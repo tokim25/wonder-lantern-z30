@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 """Verify Z30 Photo LUT host .YF4 generator and ARM Thumb-2 execution under Unicorn.
 
 Tests:
@@ -221,7 +224,7 @@ class Harness:
             pos = fsize if whence == 2 else off
             self.fd_pos[fd] = pos
             u.mem_write(outp, struct.pack('<I', pos))
-            leave(0)
+            leave(pos)        # like the camera: r0 is not a status, nonzero after a good seek
 
         def on_read(uc, addr, size, data):
             fd = u.reg_read(UC_ARM_REG_R0)
@@ -266,11 +269,13 @@ class Harness:
             if load:
                 if key == (0, 1, 0, 0):
                     val = 0x00C5187D
-                elif key == (0, 2, 0, 2):
+                elif key in ((0, 2, 0, 2), (0, 2, 0, 0)):
                     val = 0
                 elif key == (0, 7, 4, 0):
                     va = self.ats
-                    if POOL_BUF <= va < POOL_BUF + host.YF4_PAYLOAD_BYTES:
+                    if va is None:
+                        val = 1        # no page table to read here: the check goes page by page
+                    elif POOL_BUF <= va < POOL_BUF + host.YF4_PAYLOAD_BYTES:
                         val = (va & 0xFFFFF000) | CACHED
                     else:
                         val = self.par_override.get(va, (va & 0xFFFFF000) | self.par_attr)
@@ -278,8 +283,8 @@ class Harness:
                     raise AssertionError(f'Unexpected CP15 read {key}')
                 u.reg_write(UC_ARM_REG_R0 + rt, val)
             else:
-                assert key == (0, 7, 8, 1)
-                self.ats = u.reg_read(UC_ARM_REG_R0 + rt)
+                assert key in ((0, 7, 8, 1), (0, 7, 8, 0))
+                self.ats = u.reg_read(UC_ARM_REG_R0 + rt) if key[3] else None
             u.reg_write(UC_ARM_REG_PC, (addr + 4) | 1)
 
         for a in cp15:

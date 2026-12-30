@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LicenseRef-Wonder-Lantern-Community
 # Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 # See licenses/Wonder-Lantern.txt and THIRD_PARTY_NOTICES.md.
 """Focus limit per lens, in metres, and the focus distance on the photo live view
 (2026-11-28, docs/lens-focus-lock.md; the C payload modules/focus_lock/focus_lock.c).
@@ -25,6 +26,7 @@ from ...assembly import assemble, constant as c, invoke as n, jump
 from ..research.lensdrv_hook import SITES, stock as drive_stock, BUFFER
 from .focus_lock_payload import CODE, SHA256, SIZE
 from ...platform.z30_120 import BASE
+from ..card import ready_banner
 
 STATE_CELL = 0xC1832D3C   # v83: +0x18 of the page-0 record; D34 / D38 (+0x10 / +0x14) are the menu framework's block and lock
 DRAW_SITE = 0x103BC4D0
@@ -44,6 +46,7 @@ def prepare(plan):
     plan.alloc(bytes(-plan.address % 8))
     entries = plan.alloc(code)
     plan.focus_lock_entries = entries
+    plan.level_clear = entries + 24
     if not getattr(plan, 'card', False):
         # v97 (review of PR 50: no blocking SD access in the renderer hook): flash builds read
         # WL-FOCUS.CFG from the stock IMU task, once, LOAD_AFTER_MS after boot, through
@@ -68,7 +71,7 @@ def add(plan, readout=True):
     if plan.image.words(STATE_CELL, 1) != (0,):
         raise ValueError('Focus limit state cell is not zero in stock data')
     overlay = getattr(plan, 'overlay_available', False)
-    if readout and not overlay and any(edit.offset == DRAW_SITE - BASE for edit in plan.edits):
+    if readout and not overlay and ready_banner.draw_hooked(plan):
         raise ValueError('focus-lock and battery-percent / the ready banner use the same draw call')
     site = SITES[0x48]
     if plan.image.read(site, 12) != drive_stock(0x48, site):
@@ -123,8 +126,17 @@ def add_readout(plan, entries):
     portrait_ctrl = plan.features.get('portrait_ui_control')
     if portrait_ctrl:
         p_get = int(portrait_ctrl['functions']['portrait_get'], 16) & ~1
-        bypass_on = f'push {{r0, r1}}; {n(p_get)} cbz r0, fl_byp_on; movs r1, #1; str r1, [r0, #12]; fl_byp_on: pop {{r0, r1}};'
-        bypass_off = f'push {{r0, r1}}; {n(p_get)} cbz r0, fl_byp_off; movs r1, #0; str r1, [r0, #12]; fl_byp_off: pop {{r0, r1}};'
+        # Pass the active live-view grip in bits 3..4. Preserve an enclosing
+        # bypass on reentry and reuse the same state pointer on return.
+        bypass_on = f"""
+            push {{r0, r1}}; {n(p_get)}
+            ldr r1, [sp, #4]; movs r2, #0; cbz r0, fl_byp_on;
+            ldr r2, [r0, #12]; movs r3, #1; str r3, [r0, #12];
+            ldr r3, [r0]; cmp r3, #1; bne fl_byp_on;
+            ldr r3, [r0, #{portrait_ctrl['runtime_offset']}]; cmp r3, #2; bhi fl_byp_on;
+            orr r1, r1, r3, lsl #3;
+            fl_byp_on: str r0, [sp]; str r2, [sp, #4];"""
+        bypass_off = 'pop {r1, r2}; cbz r1, fl_byp_off; str r2, [r1, #12]; fl_byp_off:'
     else:
         bypass_on = bypass_off = ''
     if getattr(plan, 'overlay_available', False):
@@ -157,7 +169,7 @@ def add_readout(plan, entries):
         push {{r0, r1, r2, r3}};
         {choice}
         {bypass_on}
-        ldr r0, [sp]; ldr.w r3, ={(entries + LEVEL) | 1}; blx r3;
+        ldr r0, [sp, #{8 if portrait_ctrl else 0}]; ldr.w r3, ={(entries + LEVEL) | 1}; blx r3;
         {bypass_off}
         cmp r0, #0;
         pop {{r0, r1, r2, r3}};
@@ -170,5 +182,5 @@ def add_readout(plan, entries):
         pop {{r0, r1}};
         add sp, #0x5c; pop {{pc}};
     ''', draw, 160))
-    plan.edit(DRAW_SITE, jump(DRAW_SITE, draw, len(DRAW_EXPECTED)), 'Focus limit: distance readout', DRAW_EXPECTED)
+    ready_banner.hook_draw_call(plan, draw, 'Focus limit: distance readout')
     return draw

@@ -12,7 +12,7 @@ Status 2026-12-07: local branch `experimental/unified-af-main-2026-12-07`, built
 
 Both ON: in AF-C, Enhanced AF-C wins and the reticle stays down. In AF-S, where Enhanced AF-C does nothing, the reticle comes up.
 
-Tracking box lives in Extension menu, Focus & display. Default OFF. It exists only in builds made with the `auto-arm` preset (for example `full auto-arm`). Card builds need af-tracker or gyro-evr, whose IMU stub calls the tick. Its menu page is 986 (981 is Level type on `main`).
+Tracking box lives in Extension menu, Photo (Focus & display already has the 8 rows one screen fits). Default OFF. It exists only in builds made with the `auto-arm` preset (for example `full auto-arm`). Card builds need af-tracker or gyro-evr, whose IMU stub calls the tick. Its menu page is 986 (981 is Level type on `main`).
 
 ## Files
 

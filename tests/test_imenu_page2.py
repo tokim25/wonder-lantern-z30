@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 """imenu-page2 (experimental): a second page of 12 photo i-menu cells.
 
 Offline only (Unicorn, optional): the real framework state block, WL-IMENU.CFG save
@@ -220,8 +223,14 @@ class PageTest(unittest.TestCase):
                 for name, (site, _) in ip.F1_READS.items():
                     if name == 'imenu_f1_title':   # the whole tail of its function: test_title
                         continue
-                    fx.u.reg_write(UC_ARM_REG_R5 if name == 'imenu_f1_icons' else UC_ARM_REG_R0, entry)
-                    fx.block(site, site + 10)
+                    if name == 'imenu_f1_icons':
+                        fx.u.reg_write(UC_ARM_REG_R5, entry)
+                        resume = 0x103D3048
+                    else:
+                        fx.u.reg_write(UC_ARM_REG_R1, entry)
+                        fx.u.reg_write(UC_ARM_REG_R0, 0)
+                        resume = 0x103D30B0
+                    fx.block(site, resume)
                     self.assertEqual(fx.u.reg_read(UC_ARM_REG_R0), FAKE_ROWS + expected * 16, (name, page, index))
         # No state block yet: always the stock settings.
         bare = self.fixture({}, properties, image=self.image)
@@ -335,9 +344,9 @@ class PageTest(unittest.TestCase):
         return {item['key']: item for item in self.feature['items']}
 
     def test_items_follow_the_build(self):
-        self.assertEqual(list(self.items()), ['aspect', 'grain', 'plut', 'stamp', 'soft', 'skin'])
+        self.assertEqual(list(self.items()), ['aspect', 'grain', 'plut', 'stamp', 'soft', 'skin', 'np3'])
         first = int(self.report['features']['menu_tab']['first_image'], 16) + 6   # after the tab icon
-        self.assertEqual([int(i['image'], 16) for i in self.items().values()], [first + n for n in range(6)])
+        self.assertEqual([int(i['image'], 16) for i in self.items().values()], [first + n for n in range(7)])
 
     def test_lookup_icons_and_mark(self):
         fx = self.fixture({}, {})
@@ -473,7 +482,7 @@ class PageTest(unittest.TestCase):
         good = [0] * 12
         good[0] = 0x51
         self.assertEqual(self.overrides(self.fixture({CFG_CAMERA_PATH: unified_record(good, magic=ip.MAGIC1)}, {})), good)
-        for bad in (0x07, 0x56, 0x60, 0xFF):                  # a stock item, not an item of this build, beyond
+        for bad in (0x07, 0x57, 0x60, 0xFF):                  # a stock item, not an item of this build, beyond
             codes = list(good)
             codes[11] = bad
             fx = self.fixture({CFG_CAMERA_PATH: unified_record(codes, magic=ip.MAGIC1)}, {})
@@ -530,10 +539,12 @@ class PageTest(unittest.TestCase):
         # strip, never a lent stock sub-page; stock cells run the stock handler.
         fx = self.fixture({}, {})
         u = fx.u
+        u.hook_add(UC_HOOK_CODE, lambda uc, a, s, d: fx.ret(0), begin=0x1042B65E, end=0x1042B65E)
+        u.hook_add(UC_HOOK_CODE, lambda uc, a, s, d: fx.ret(0), begin=ip.OK_NEXT_CALL, end=ip.OK_NEXT_CALL)
         u.hook_add(UC_HOOK_CODE, lambda uc, a, s, d: (fx.log.append(('stock', u.reg_read(UC_ARM_REG_R5))),
                                                       u.reg_write(UC_ARM_REG_R0, 0x77),
                                                       u.reg_write(UC_ARM_REG_PC, ip.OK[0] + 0x136 | 1)),
-                   begin=ip.OK[0] + 10, end=ip.OK[0] + 10)
+                   begin=ip.OK_HOOK[0] + len(ip.OK_HOOK[1]), end=ip.OK_HOOK[0] + len(ip.OK_HOOK[1]))
         u.hook_add(UC_HOOK_CODE, lambda uc, a, s, d: (fx.log.append(('strip', u.reg_read(UC_ARM_REG_R0))), fx.ret(0)),
                    begin=ip.STRIP_ENTER, end=ip.STRIP_ENTER)
         codes = list(PAGE2_DEFAULTS)
@@ -838,7 +849,7 @@ class LutTest(unittest.TestCase):
         lut = self.report['features']['photo_lut_control']
         vkey = int(self.feature['borrows']['plut']['vkey'], 16)
         self.assertEqual(fx.call(ip.SETTING_GET[0], (vkey,)), fx.word(lut['state_offset']))
-        self.assertEqual(list(self.feature['borrows']), ['plut'])
+        self.assertEqual(list(self.feature['borrows']), ['plut', 'np3'])
         self.assertFalse(self.feature['lut_picker'])
         self.assertIn('plut', self.feature['double_row_strips'])
 
@@ -995,6 +1006,9 @@ class PickerTest(unittest.TestCase):
         self.assertEqual((one[0], one[2:]), ('image', box))
         self.assertEqual((two[0], two[2:]), ('image', box))
         self.assertNotEqual(one[1], two[1])                    # "1/2" and "2/2"
+        self.assertEqual(frame(page=1), [])                    # throttled within BADGE_REDRAW_MS: no redundant VG_IMAGE
+        u.mem_write(ip.MS_CLOCK, struct.pack('<I', ip.BADGE_REDRAW_MS + 10))
+        self.assertEqual(len(frame(page=1)), 1)                # after BADGE_REDRAW_MS: refreshed once
         self.assertEqual(frame(target=1), [])                  # another layer: nothing
         u.mem_write(ip.UI_SERVICE_PHASE, b'\0')
         self.assertEqual(frame(), [])                          # before the UI service: nothing
@@ -1015,7 +1029,7 @@ class PickerTest(unittest.TestCase):
         u.hook_add(UC_HOOK_CODE, lambda uc, a, s, d: (clear_calls.append(1), fx.ret(0)),
                    begin=ip.VG_CLEAR, end=ip.VG_CLEAR)
         # Resume point after CLEAR_SITE (0x103BC19C): stop emulation cleanly.
-        resume = ip.CLEAR_SITE[0] + len(ip.CLEAR_SITE[1])
+        resume = ip.CLEAR_RESUME
         frame()                                                # badge is now on screen
         u.mem_write(ip.TARGET, bytes([2]))
         u.mem_write(ip.VIEW_KIND, bytes([3]))
@@ -1026,6 +1040,7 @@ class PickerTest(unittest.TestCase):
         r4_buf = 0x80002000
         fx.map(r4_buf, 0x2000)
         sp_addr = r4_buf + 0x1800
+        u.reg_write(UC_ARM_REG_R0, r4_buf)
         u.reg_write(UC_ARM_REG_R4, r4_buf)
         u.reg_write(UC_ARM_REG_R5, 0x12345678)
         u.reg_write(UC_ARM_REG_SP, sp_addr)
@@ -1037,6 +1052,7 @@ class PickerTest(unittest.TestCase):
         u.mem_write(ip.VIEW_KIND, bytes([0]))
         drawn.clear()
         clear_calls.clear()
+        u.reg_write(UC_ARM_REG_R0, r4_buf)
         u.reg_write(UC_ARM_REG_R4, r4_buf)
         u.reg_write(UC_ARM_REG_R5, 0x87654321)
         u.reg_write(UC_ARM_REG_SP, sp_addr)
@@ -1046,6 +1062,7 @@ class PickerTest(unittest.TestCase):
         self.assertEqual(struct.unpack('<I', u.mem_read(r4_buf + 0x18, 4))[0], 0x87654321)
         # Second CLEAR: already erased, no extra VG_RECT.
         drawn.clear()
+        u.reg_write(UC_ARM_REG_R0, r4_buf)
         u.reg_write(UC_ARM_REG_SP, sp_addr)
         u.emu_start(ip.CLEAR_SITE[0] | 1, resume, count=2000)
         self.assertEqual(drawn, [])

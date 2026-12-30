@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 """SD-card feature patches: a small resident firmware plus Z30/WL.PATCH.
 
 Camera facts this relies on (docs/card-loader-probe.md, measured on a Z30):
@@ -320,19 +323,62 @@ def _check_capabilities(plan, resident):
 # --- card patch ---------------------------------------------------------------
 
 def build_card(source, preset, resident, menu_tab=False, build_tag='dev', ready_banner=True, banner_debug=False,
-               ptp_xfer=False, universal=False, core_api=False):
+               ptp_xfer=False, universal=False, core_api=False, slow_preview=False, oversampled_1080p=False,
+               shot_timing=False):
     """Link the preset at LINK_BASE, derive relocations, check them at a third base."""
     links = {}
     for base in (LINK_BASE,) + CHECK_BASES:
         plan, report = build(source, preset, card=True, tail_base=base, resident=resident.symbols,
                              menu_tab=menu_tab, build_tag=build_tag, resident_id=resident.identity,
                              ready_banner=ready_banner, banner_debug=banner_debug, ptp_xfer=ptp_xfer,
-                             core_api=core_api)
+                             core_api=core_api, slow_preview=slow_preview, oversampled_1080p=oversampled_1080p,
+                             shot_timing=shot_timing)
         links[base] = plan
     first, second, third = (links[b] for b in (LINK_BASE,) + CHECK_BASES)
     patch, summary = link_plans(first, second, third, resident, universal)
     report.update(card=summary)
     return patch, report
+
+
+# All known return-into-patch hook windows have been moved to call-free windows.
+# Do not add to this set: fix the hook instead.
+KNOWN_RETURN_INTO_PATCH = frozenset()
+
+
+def thumb_calls(code):
+    """(offset, size) of each BL/BLX in Thumb CODE, walking from its first byte."""
+    calls, i = [], 0
+    while i + 2 <= len(code):
+        hw = int.from_bytes(code[i:i + 2], 'little')
+        if hw >> 11 in (0x1D, 0x1E, 0x1F):
+            if i + 4 <= len(code) and hw >> 11 == 0x1E:
+                if int.from_bytes(code[i + 2:i + 4], 'little') & 0xC000 == 0xC000:
+                    calls.append((i, 4))
+            i += 4
+        else:
+            if hw & 0xFF87 == 0x4780:
+                calls.append((i, 2))
+            i += 2
+    return calls
+
+
+def _check_return_into_patch(edits):
+    """Refuse code hooks whose window holds a call returning inside it.
+
+    The card loader writes code while tasks run. A task that is inside a call made from
+    the window when the jump is written returns into the middle of the new bytes (the jump
+    literal) and runs data as code: 2026-12-13, the ready banner's old window at 0x103BC4D0
+    (bl IMAGE; add sp; pop {pc}) left the graphics dispatcher looping, so the live view
+    crawled and no key, not even the power switch, worked until the battery came out."""
+    for edit in edits:
+        if not card_loader.CODE_LO <= edit.address < card_loader.CODE_HI:
+            continue
+        # A call may stay inside only when the code it returns to does not change.
+        inside = [edit.address + i for i, n in thumb_calls(edit.expected)
+                  if edit.replacement[i + n:] != edit.expected[i + n:]]
+        if inside and edit.address not in KNOWN_RETURN_INTO_PATCH:
+            raise ValueError(f'{edit.name}: the hook window at {edit.address:#x} holds a call at '
+                             f'{inside[0]:#x} that returns inside it (live-patch race); hook a call-free window')
 
 
 def link_plans(first, second, third, resident, universal=False, name='tail'):
@@ -387,6 +433,7 @@ def link_plans(first, second, third, resident, universal=False, name='tail'):
         if relocate(edit.replacement, edit.relocs, moved) != other:
             raise ValueError(f'{edit.name}: relocations do not reproduce the third link')
     _check_overlaps(edits)
+    _check_return_into_patch(edits)
     patch = CardPatch(0 if universal else resident.identity, bytes(first.tail), tail_relocs, edits, init)
     return patch, dict(tail_bytes=len(patch.tail), tail_relocs=len(tail_relocs),
                        edits=len(edits), ram_edits=len(first.ram_edits), init_functions=len(init),
@@ -660,9 +707,92 @@ def load(patch, memory, base, resident_id, call=None):
 # --- kit on disk ----------------------------------------------------------------
 
 RESIDENT_NAME, REPORT_NAME, PATCH_PATH = 'EG209020.BIN', 'EG209020.json', Path('Z30') / 'WL.PATCH'
+PAT_PATH = Path('Z30') / 'WL.PAT'
 LOADER_INFO_PATH = Path('Z30') / 'WL-LOADER.JSON'
 LOG_PATH = Path('Z30') / 'WL.LOG'
 LUT_DIR = Path('Z30') / 'LUT'
+NP3_DIR = Path('Z30') / 'NP3'
+FAT_FILESYSTEMS = frozenset({'FAT', 'FAT12', 'FAT16', 'FAT32', 'VFAT', 'MSDOS'})
+
+
+def _existing_ancestor(path):
+    p = Path(path).resolve()
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return p
+
+
+def volume_filesystem(path):
+    """Normalized uppercase filesystem name for PATH (e.g. 'FAT32', 'EXFAT', 'NTFS'), or ''."""
+    import subprocess
+    import sys
+    try:
+        target = _existing_ancestor(path)
+    except OSError:
+        return ''
+    if sys.platform == 'win32':
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        root_buf = ctypes.create_unicode_buffer(261)
+        if k32.GetVolumePathNameW(str(target), root_buf, len(root_buf)):
+            root = root_buf.value
+        else:
+            root = target.anchor
+        if not root:
+            return ''
+        fs_buf = ctypes.create_unicode_buffer(64)
+        if k32.GetVolumeInformationW(root, None, 0, None, None, None, fs_buf, len(fs_buf)):
+            return fs_buf.value.strip().upper()
+        return ''
+    if sys.platform == 'darwin':
+        try:
+            out = subprocess.run(['/sbin/mount'], capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ''
+        target_str = str(target)
+        best_len, best_fs = -1, ''
+        for line in out.splitlines():
+            # Format: <dev> on <mountpoint> (<fstype>, ...)
+            if ' on ' not in line or ' (' not in line:
+                continue
+            rest = line.split(' on ', 1)[1]
+            mp, _, tail = rest.rpartition(' (')
+            fstype = tail.split(',', 1)[0].rstrip(')').strip().upper()
+            if (target_str == mp or target_str.startswith(mp.rstrip('/') + '/')) and len(mp) > best_len:
+                best_len, best_fs = len(mp), fstype
+        return best_fs
+    try:
+        mounts = Path('/proc/mounts').read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return ''
+    target_str = str(target)
+    best_len, best_fs = -1, ''
+    for line in mounts.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mp = parts[1].replace('\\040', ' ')
+        fstype = parts[2].strip().upper()
+        if (target_str == mp or target_str.startswith(mp.rstrip('/') + '/')) and len(mp) > best_len:
+            best_len, best_fs = len(mp), fstype
+    return best_fs
+
+
+def is_fat_filesystem(path):
+    """True when PATH lives on a FAT/FAT32 volume where 8.3 short names may not match WL~1.PAT."""
+    return volume_filesystem(path) in FAT_FILESYSTEMS
+
+
+def needs_fat32_pat(folder, fat32_compat=None):
+    """Whether Z30/WL.PAT should be written alongside Z30/WL.PATCH in FOLDER.
+
+    On FAT32 volumes, Windows may assign a hash-based 8.3 short name (e.g. WL2E3A~1.PAT)
+    to WL.PATCH that the camera's FAT32 driver cannot find via WL~1.PAT (issue #78).
+    Also returns True if Z30/WL.PAT already exists so updates never leave a stale copy.
+    """
+    if fat32_compat is not None:
+        return bool(fat32_compat)
+    return is_fat_filesystem(folder) or (Path(folder) / PAT_PATH).is_file()
 
 
 def _log_fields(line):
@@ -726,7 +856,20 @@ def loader_info_payload(resident, build_tag=None):
 
 def inspect_lut_slots(card_root):
     """Return status of Z30/LUT/LUT01..16.YF4 (falling back to legacy LUT1..9.YF4) on CARD_ROOT."""
-    from .host.photo_lut import LUT_SLOTS, YF4_FILE_BYTES, YF4_MAGIC, legacy_slot_filename, slot_filename
+    from .host.photo_lut import (
+        DLTP_FILE_BYTES,
+        DLTP_RGB65_FILE_BYTES,
+        DLTP_VERSION,
+        LUT_SLOTS,
+        MIPU_BLOCK_OFFSET,
+        MIPU_FLAG_DIRECT_ISP,
+        MIPU_MAGIC,
+        RGB65_FILE_BYTES,
+        YF4_HEADER_BYTES,
+        YF4_MAGIC,
+        legacy_slot_filename,
+        slot_filename,
+    )
     root = Path(card_root)
     slots = []
     for idx in range(1, LUT_SLOTS + 1):
@@ -737,19 +880,86 @@ def inspect_lut_slots(card_root):
             if legacy and (root / LUT_DIR / legacy).is_file():
                 rel = LUT_DIR / legacy
                 path = root / rel
-        info = dict(slot=idx, rel=rel.as_posix(), exists=False, bytes=0, title='')
+        info = dict(slot=idx, rel=rel.as_posix(), exists=False, bytes=0, title='', isp_only=False)
         if path.is_file():
             try:
                 size = path.stat().st_size
                 info['exists'] = True
                 info['bytes'] = size
                 with path.open('rb') as f:
-                    hdr = f.read(80)
+                    hdr = f.read(MIPU_BLOCK_OFFSET + 8)
                 if len(hdr) >= 80 and struct.unpack_from('<I', hdr, 0)[0] == YF4_MAGIC:
                     info['title'] = hdr[48:80].split(b'\0', 1)[0].decode('ascii', 'replace').strip()
-                    info['valid'] = (size == YF4_FILE_BYTES)
+                    is_direct = (
+                        size in (YF4_HEADER_BYTES, RGB65_FILE_BYTES)
+                        and len(hdr) >= MIPU_BLOCK_OFFSET + 8
+                        and struct.unpack_from('<I', hdr, MIPU_BLOCK_OFFSET)[0] == MIPU_MAGIC
+                        and bool(struct.unpack_from('<I', hdr, MIPU_BLOCK_OFFSET + 4)[0] & MIPU_FLAG_DIRECT_ISP)
+                    )
+                    info['isp_only'] = is_direct
+                    # The camera loads DLTP tables only (#82); older 64 MiB / NU20 / DLT8 / DLTC
+                    # files need converting (tools/make_yf4.py takes them as input).
+                    info['valid'] = (size in (DLTP_FILE_BYTES, DLTP_RGB65_FILE_BYTES)
+                                     and struct.unpack_from('<I', hdr, 4)[0] == DLTP_VERSION) or is_direct
                 else:
                     info['valid'] = False
+            except OSError:
+                info['valid'] = False
+        slots.append(info)
+    return slots
+
+
+def np3_slot_filename(slot):
+    """Canonical .YF4 filename for a 1-based Cloud Color NP3 slot (B01.YF4 .. B16.YF4)."""
+    return f'B{int(slot):02d}.YF4'
+
+
+def inspect_np3_slots(card_root):
+    """Return status of Z30/NP3/B01..16.YF4 (falling back to legacy B1..9.YF4 / C1..9.YF4) on CARD_ROOT."""
+    from .host.cloud_np3 import compiler as np3_compiler
+    root = Path(card_root)
+    slots = []
+    for idx in range(1, 17):
+        rel = NP3_DIR / np3_slot_filename(idx)
+        path = root / rel
+        if not path.is_file() and 1 <= idx <= 9:
+            for legacy in (f'B{idx}.YF4', f'C{idx}.YF4'):
+                cand_rel = NP3_DIR / legacy
+                if (root / cand_rel).is_file():
+                    rel = cand_rel
+                    path = root / cand_rel
+                    break
+        info = dict(slot=idx, rel=rel.as_posix(), exists=False, bytes=0, title='', valid=False, isp_only=False)
+        if path.is_file():
+            try:
+                size = path.stat().st_size
+                info['exists'] = True
+                info['bytes'] = size
+                with path.open('rb') as f:
+                    hdr = f.read(np3_compiler.RGB65_FILE_BYTES)
+                is_direct = False
+                if len(hdr) >= np3_compiler.MIPU_BLOCK_OFFSET + 8:
+                    magic = struct.unpack_from('<I', hdr, 0)[0]
+                    if magic == np3_compiler.YF4_MAGIC and len(hdr) >= 80:
+                        info['title'] = hdr[48:80].split(b'\0', 1)[0].decode('ascii', 'replace').strip()
+                    mp_magic = struct.unpack_from('<I', hdr, np3_compiler.MIPU_BLOCK_OFFSET)[0]
+                    mp_flags = struct.unpack_from('<I', hdr, np3_compiler.MIPU_BLOCK_OFFSET + 4)[0]
+                    has_base_hdr = (
+                        magic == np3_compiler.YF4_MAGIC
+                        and mp_magic == np3_compiler.MIPU_MAGIC
+                        and bool(mp_flags & np3_compiler.MIPU_FLAG_DIRECT_ISP)
+                    )
+                    if has_base_hdr:
+                        if mp_flags & np3_compiler.MIPU_FLAG_RGB65:
+                            is_direct = (
+                                size == np3_compiler.RGB65_FILE_BYTES
+                                and len(hdr) >= np3_compiler.YF4_HEADER_BYTES + np3_compiler.RGB65_BLOCK_BYTES
+                                and struct.unpack_from('<I', hdr, np3_compiler.YF4_HEADER_BYTES)[0] == np3_compiler.RGB65_MAGIC
+                            )
+                        else:
+                            is_direct = size in (np3_compiler.YF4_HEADER_BYTES, np3_compiler.RGB65_FILE_BYTES)
+                info['isp_only'] = is_direct
+                info['valid'] = is_direct
             except OSError:
                 info['valid'] = False
         slots.append(info)
@@ -852,8 +1062,25 @@ def inspect_card_loader(card_root, expected_resident=None, include_luts=True):
             status = 'unknown'
 
     patch_file = root / PATCH_PATH
+    pat_file = root / PAT_PATH
     cfg_file = root / CFG_REL_PATH
     eg_file = root / RESIDENT_NAME
+    filesystem = volume_filesystem(root)
+    is_fat32 = filesystem in FAT_FILESYSTEMS
+    has_patch_file = patch_file.is_file()
+    has_pat = pat_file.is_file()
+    if has_patch_file and has_pat:
+        try:
+            same = (patch_file.stat().st_size == pat_file.stat().st_size
+                    and patch_file.read_bytes() == pat_file.read_bytes())
+        except OSError:
+            same = False
+        fat32_pat_sync = 'ok' if same else 'mismatch'
+    elif is_fat32 and has_patch_file and not has_pat:
+        fat32_pat_sync = 'missing'
+    else:
+        fat32_pat_sync = 'ok'
+    active_patch = patch_file if has_patch_file else (pat_file if has_pat else None)
     return dict(
         status=status,
         source=source,
@@ -864,8 +1091,12 @@ def inspect_card_loader(card_root, expected_resident=None, include_luts=True):
         last_load_status=last_load_status,
         last_load_status_text=card_loader.RESULTS.get(last_load_status) if last_load_status is not None else None,
         has_resident_eg=eg_file.is_file(),
-        has_patch=patch_file.is_file(),
-        patch_bytes=patch_file.stat().st_size if patch_file.is_file() else 0,
+        has_patch=has_patch_file or has_pat,
+        has_pat=has_pat,
+        patch_bytes=active_patch.stat().st_size if active_patch is not None else 0,
+        filesystem=filesystem,
+        is_fat32=is_fat32,
+        fat32_pat_sync=fat32_pat_sync,
         has_cfg=cfg_file.is_file(),
         lut_slots=inspect_lut_slots(root) if include_luts else [],
     )
@@ -913,11 +1144,13 @@ def default_build_tag():
     return f'{datetime.date.today():%m-%d} {version or "app"}'
 
 
-def kit_outputs(folder, patch_only=False, loader_only=False, mods=()):
+def kit_outputs(folder, patch_only=False, loader_only=False, mods=(), fat32_compat=None):
     """Files a kit writes. MODS: ModFile list (mod_set) whose Z30/MODS files come with WL.PATCH."""
     folder = Path(folder)
     resident = [folder / RESIDENT_NAME, folder / REPORT_NAME]
     patch = [folder / PATCH_PATH]
+    if not loader_only and needs_fat32_pat(folder, fat32_compat):
+        patch.append(folder / PAT_PATH)
     if mods and not loader_only:
         from . import mod_set
         patch += [folder / path for path in mod_set.files(mods)]
@@ -926,7 +1159,7 @@ def kit_outputs(folder, patch_only=False, loader_only=False, mods=()):
 
 def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, build_tag=None,
               ready_banner=True, banner_debug=False, loader_only=False, rebuild_resident=False,
-              ptp_xfer=False, overwrite=False, core_api=False, mods=()):
+              ptp_xfer=False, overwrite=False, core_api=False, mods=(), fat32_compat=None):
     """Write FOLDER/EG209020.BIN + .json + Z30/WL-LOADER.JSON (resident loader EG) and FOLDER/Z30/WL.PATCH.
 
     With patch_only only WL.PATCH is written, built for the resident EG already in
@@ -937,6 +1170,10 @@ def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, bu
     built deterministically from the stock firmware, so that is the one flashed from
     this program. Never overwrites a file unless overwrite=True.
 
+    On FAT/FAT32 volumes (or when Z30/WL.PAT already exists), also writes/syncs
+    Z30/WL.PAT with identical bytes so the camera's 8.3 FAT32 driver always loads
+    the latest patch (issue #78).
+
     MODS (Phase 5): mod specs for mod_set.load (catalog names, .c or .PAT files, or
     ModFile objects); they need and imply core_api. Their .PAT files and MODS.LST go to
     FOLDER/Z30/MODS after every mod passed mod_set.check against this WL.PATCH."""
@@ -944,13 +1181,16 @@ def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, bu
     from .container import CONTAINER_SHA256, extract_eg
     folder = Path(folder)
     eg, meta, patch_path = folder / RESIDENT_NAME, folder / REPORT_NAME, folder / PATCH_PATH
+    pat_path = folder / PAT_PATH
     loader_info_path = folder / LOADER_INFO_PATH
     if patch_only and loader_only:
         raise ValueError('patch_only and loader_only exclude each other')
+    write_pat = False if loader_only else needs_fat32_pat(folder, fat32_compat)
     mods = [] if loader_only else [m if isinstance(m, mod_set.ModFile) else mod_set.load(m) for m in mods]
     core_api = bool(core_api or mods)
     if not overwrite:
-        existing = [str(path) for path in kit_outputs(folder, patch_only, loader_only, mods) if path.exists()]
+        existing = [str(path) for path in kit_outputs(folder, patch_only, loader_only, mods, fat32_compat=write_pat)
+                    if path.exists()]
         if existing:
             raise ValueError(f'Refusing to overwrite: {", ".join(existing)}')
     stock = extract_eg(Path(source_path).read_bytes())
@@ -1012,6 +1252,10 @@ def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, bu
         with patch_path.open(bin_mode) as f:
             f.write(blob)
         written.append(patch_path)
+        if write_pat:
+            with pat_path.open(bin_mode) as f:
+                f.write(blob)
+            written.append(pat_path)
         for relative, data in (mod_set.files(mods) if mods else {}).items():
             path = folder / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -1020,6 +1264,8 @@ def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, bu
             written.append(path)
     return dict(resident=resident, resident_from=resident_from, resident_sha256=hashlib.sha256(resident.image).hexdigest(),
                 patch_bytes=None if blob is None else len(blob),
+                fat32_compat=bool(blob is not None and write_pat),
+                filesystem=volume_filesystem(folder),
                 card=card_report and card_report['card'],
                 enabled=card_report.get('enabled_features', []) if card_report else [], written=written,
                 core_api=bool(card_report and 'core_api' in card_report['features']),

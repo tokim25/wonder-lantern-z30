@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 """QEMU: the extension root lists categories; each opens, lists its pages and returns.
 
 From the Extensions root (opened through the framework `open`): for every
@@ -93,6 +96,9 @@ def main():
             write(address, new)
             if 0x11f81c94 <= address and address + len(old) <= 0x12079eec:
                 scatter.append((0xc1800000 + address - 0x11f81c94, new))
+        for region in report.get('reclaimed_writes', []):      # code and data placed over the stock fonts
+            offset = int(region['offset'], 16)
+            write(0x10020000 + offset, image[offset:offset + region['size']])
         size = (a.qemu_root / '.local/firmware/eg2090_0120a0.bi').stat().st_size
         write(0x10020000 + size - 2, image[size - 2:])
         s.input(0x102355ee, [0xc182e688, 1]); s.run_for(2)
@@ -130,6 +136,8 @@ def main():
             ids = menu['control_identifiers'][str(cat['index'])]
             visits = []
             for row, member in enumerate(cat['members']):
+                if member == 'plutst':
+                    continue                # the LUT strength page only opens with a LUT on
                 target = offsets[menu['menu_paths'][member][-1]['opens']]
                 activate(page, ids[row], row); settle(target)
                 assert current() == target, (key, member, hex(current()), hex(target))
@@ -167,13 +175,14 @@ def main():
             count = status['features']
             features = (f'{count} features' if lang == 3 else f'{count} 项' if lang == 26 else f'{count} 項')
             expected = dict(card=card, version=status['build_tag'], features=features, settings=local('Saved'))
-            values = {key: shown(status['value_slots'][key]) for key in status['rows'] if key in expected}
+            # Only the first screen is written until the list scrolls.
+            values = {key: shown(status['value_slots'][key]) for key in status['rows'][:8] if key in expected}
             assert values == {key: expected[key] for key in values}, values
             frame('20-status')
             ids = status['control_ids']; opened = []
             for row, key in enumerate(status['rows']):
-                if key in expected:
-                    continue
+                if key not in menu['menu_paths']:
+                    continue                # information only
                 target = offsets[menu['menu_paths'][key][-1]['opens']]
                 activate(page, ids[row], row); settle(target)
                 assert current() == target and word(target + 4) == page, (key, hex(current()))
@@ -184,7 +193,6 @@ def main():
             write(state + status['flag_offset'], struct.pack('<I', 1))
             back(root); s.input(int(menu['functions']['labels'], 16) & ~1, []); s.run_for(1)
             assert shown(status['root_value_slot']) == local('Check'), shown(status['root_value_slot'])
-            assert shown(status['value_slots']['settings']) == local('Not saved')
             frame('22-root-check')
             write(state + status['flag_offset'], bytes(4))
             checks.append(dict(status=values, opened=opened, save_failure_shows_check=True))

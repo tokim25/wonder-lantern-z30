@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 """Sample the colour-chart patches in a photo or live-view frame of tools/make_lut_chart.py.
 
 Finds the four corner markers (white squares with a black centre), maps the chart's
@@ -59,7 +62,8 @@ def find_markers(img):
     dark = grey < 0.25 * np.percentile(grey, 99.5)
 
     def box_mean(y0, y1, x0, x1):
-        return grey[max(0, y0):max(0, y1), max(0, x0):max(0, x1)].mean()
+        box = grey[max(0, y0):max(0, y1), max(0, x0):max(0, x1)]
+        return box.mean() if box.size else np.nan
 
     candidates = []
     min_count = max(4, int(0.00008 * h * w))

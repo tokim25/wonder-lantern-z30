@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 """Worker process: loads one version's z30_extensions and answers the builder window.
 
 Started by app.Worker with the environment:
@@ -11,6 +14,7 @@ z30_extensions.gui.Api (only those in METHODS); replies are {'id', 'ok', 'result
 Kept free of package-relative imports so it also runs as a plain script.
 """
 import datetime
+import errno
 import importlib.util
 import os
 import sys
@@ -20,7 +24,9 @@ from pathlib import Path
 
 # Api methods the page may call; dialogs and URLs stay in the window process.
 METHODS = ('initial', 'check_source', 'resolve', 'patch_folder', 'next_kit', 'folder_state', 'list_drives',
-           'inspect_card', 'build', 'inspect_cube', 'convert_lut', 'convert_builtin_lut',
+           'inspect_card', 'build', 'inspect_cube', 'preview_lut', 'convert_lut', 'convert_builtin_lut',
+           'inspect_np3_file', 'inspect_np3_slots',
+           'convert_cloud_np3', 'delete_cloud_np3_slot',
            'example_sound', 'save_sound')
 
 
@@ -95,6 +101,14 @@ def serve(conn, api, gui):
         try:
             if method == 'hello':
                 result = hello(api, gui)
+            elif method == '__check_folder__':
+                try:
+                    with os.scandir(args[0]) as entries:
+                        next(entries, None)
+                    result = (errno.EROFS if args[1] and os.statvfs(args[0]).f_flag & os.ST_RDONLY
+                              else None)
+                except OSError as error:
+                    result = error.errno
             elif method in METHODS and callable(getattr(api, method, None)):
                 func = getattr(api, method)
                 result = func(*fit_args(func, args))
@@ -115,8 +129,25 @@ def serve(conn, api, gui):
         threading.Thread(target=handle, args=(req,), daemon=True).start()
 
 
+def _inherit_local_deps():
+    """Allow local source runs with .pydeps / external DLLs to propagate into the worker."""
+    if getattr(sys, 'frozen', False):
+        return
+    pydeps = Path(__file__).resolve().parents[2] / '.pydeps'
+    if pydeps.is_dir() and str(pydeps) not in sys.path:
+        sys.path.insert(0, str(pydeps))
+    for extra in os.environ.get('WL_EXTRA_SYS_PATH', '').split(os.pathsep):
+        if extra and extra not in sys.path:
+            sys.path.insert(0, extra)
+    if sys.platform == 'win32' and hasattr(os, 'add_dll_directory'):
+        for dll_dir in os.environ.get('WL_EXTRA_DLL_DIRS', '').split(os.pathsep):
+            if dll_dir and Path(dll_dir).is_dir():
+                os.add_dll_directory(dll_dir)
+
+
 def main():
     _log_streams()
+    _inherit_local_deps()
     from multiprocessing.connection import Client
     host, _, port = os.environ['WL_WORKER_ADDR'].rpartition(':')
     conn = Client((host, int(port)), authkey=bytes.fromhex(os.environ['WL_WORKER_KEY']))

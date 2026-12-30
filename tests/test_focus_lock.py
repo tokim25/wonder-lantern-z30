@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 """Unicorn: the focus limit payload (modules/focus_lock, features/photo/focus_lock.py).
 
 The payload itself, run with stubbed firmware calls: the distance text, the menu
@@ -25,6 +28,7 @@ TARGET, VIEW, PHASE, BUSY0, BUSY1 = 0xC1808758, 0xC18292AC, 0xC181F6FC, 0xC20169
 DRIVE, DRAW, MENU, STATE, TEXT, LEVEL = 0, 4, 8, 12, 16, 20
 ACC, LVDESC = 0xC1D413AC, 0x20017000
 ATLAS = 0x2001F000
+HORIZON = 436 - 60                         # one side of the Type A horizon (LV_HALF - LV_GAP)
 
 
 def code(metres):
@@ -52,6 +56,8 @@ class FocusLockPayloadTest(unittest.TestCase):
             u.mem_write(0x20018000 + 0x100 * i, bytes((0, 0, i + 1, 24)))
         u.mem_write(ATLAS, b''.join(struct.pack('<IHHHH', 0x20018000 + 0x100 * i, 1, 0, 14 if i < 12 else 24, 0)
                                     for i in range(14)))
+        self.paint_state = {0x1105: 0x1F01, 0xC1A0: 17}
+        self.fill = 0x4523
         self.blend = 0
         self.matrix = [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0]
         self.loaded = []
@@ -96,6 +102,8 @@ class FocusLockPayloadTest(unittest.TestCase):
                 rc = struct.unpack('<4iI', u.mem_read(r(0), 20))
                 self.rects.append(rc + (self.blend,))
                 self.paint(*rc)
+                self.fill = 0
+                self.paint_state.update({0x1105: 0, 0xC1A0: 0})
                 if rc[4] == 0xFFFFFFFF and rc[3] == 24:                # a glyph: (index, x, top, w, h)
                     self.images.append((rc[2] - 1, rc[0], 480 - rc[1] - rc[3], rc[2], rc[3]))
                 ret(0)
@@ -104,11 +112,19 @@ class FocusLockPayloadTest(unittest.TestCase):
                 pixels = struct.unpack_from('<I', dsc, 8)[0]
                 x0, y0, x1, y1 = struct.unpack_from('<4h', dsc, 0x18)
                 self.images.append((self.atlas_index.get(pixels, -1), x0, y0, x1 - x0, y1 - y0)); ret(0)
+            elif addr == 0x1050AD82:
+                self.assertEqual(r(0), 2)
+                ret(self.fill)
+            elif addr == 0x1050AD66:
+                self.assertEqual(r(1), 2)
+                self.fill = r(0)
+                ret(0)
             elif addr == 0x1050A47C:                                   # vgGeti
-                ret(self.mode if r(0) == 0x1100 else self.scissoring if r(0) == 0x1115 else self.blend)
+                ret(self.mode if r(0) == 0x1100 else self.scissoring if r(0) == 0x1131 else self.paint_state.get(r(0), self.blend))
             elif addr == 0x1050A406:                                   # vgSeti
                 if r(0) == 0x1100: self.mode = r(1)
-                elif r(0) == 0x1115: self.scissoring = r(1)
+                elif r(0) == 0x1131: self.scissoring = r(1)
+                elif r(0) in self.paint_state: self.paint_state[r(0)] = r(1)
                 else: self.blend = r(1)
                 ret(0)
             elif addr == 0x1050A442:                                   # vgSetiv(VG_SCISSOR_RECTS, n, values)
@@ -136,7 +152,7 @@ class FocusLockPayloadTest(unittest.TestCase):
                         self.fb[row:row + w] = struct.unpack(f'<{w}I', u.mem_read(data + j * stride, 4 * w))
                 ret(0)
         for a in (0x10477C9C, 0x10211F4C, 0x102C89C4, 0x102C8AFC, 0x102C8A3A, 0x102C8A6A, 0x102C89EE, 0x1047743C, 0x1050A47C, 0x1050A406,
-                  0x1050A34E, 0x1050A336, 0x1050B0F4, 0x1050AFB8, 0x1050A442, 0x1050A4D0, 0x1050A496):
+                  0x1050A34E, 0x1050A336, 0x1050B0F4, 0x1050AFB8, 0x1050A442, 0x1050A4D0, 0x1050A496, 0x1050AD82, 0x1050AD66):
             u.hook_add(UC_HOOK_CODE, hook, begin=a, end=a + 1)
 
     @staticmethod
@@ -159,12 +175,15 @@ class FocusLockPayloadTest(unittest.TestCase):
                     if sign and (cross > 0) != (sign > 0): return False
                     sign = cross
             return True
-        clip = self.scissor[:4] if self.scissoring else None
+        clips = [self.scissor[i:i+4] for i in range(0, len(self.scissor), 4)]
         for py in range(lo_y, hi_y):
             for px in range(lo_x, hi_x):
-                if clip and not (clip[0] <= px < clip[0] + clip[2] and clip[1] <= py < clip[1] + clip[3]):
+                if self.scissoring and not any(a <= px < a + w and b <= py < b + h for a, b, w, h in clips):
                     continue
                 if inside(px + 0.5, py + 0.5):
+                    # Model opaque destination protection (no AA or partial-alpha colour math).
+                    if self.blend == 0x2002 and self.fb[py * 720 + px] & 255 == 255:
+                        continue
                     self.fb[py * 720 + px] = rgba
 
     def set_lens(self, serial=None, metres=None, pos=None, scale=None, focal=None, raw=None):
@@ -444,18 +463,273 @@ class FocusLockPayloadTest(unittest.TestCase):
         for j in range(y, y + h):
             self.fb[j * 720 + x:j * 720 + x + w] = [colour] * w
 
+    def test_type_a_busy_keeps_snapshot_and_suppresses_only_level(self):
+        self.tilt(10)
+        self.level()
+        dot = bytes(20) + struct.pack('<6H', 12, 12, 354, 234, 366, 246)
+        self.pixels.clear()
+        self.rects.clear()
+        for addr, normal in ((BUSY0, 0), (BUSY1, 0), (PHASE, 1), (VIEW, 0)):
+            self.u.mem_write(addr, bytes([3]))
+            self.assertEqual(self.other_image(), 0)
+            self.assertEqual(self.level(), 1)
+            self.assertEqual(self.level(desc=dot), 1)
+            self.assertEqual(self.call(LEVEL, 0, 1), 1)
+            self.assertEqual(self.level(choice=0), 0)
+            self.u.mem_write(addr, bytes([normal]))
+        self.assertFalse(self.pixels + self.rects)
+        self.tilt(-10)
+        self.level()
+        self.level(choice=0)
+        self.assertFalse(self.changed_outside())
+
+    def test_type_a_clips_and_ui(self):
+        self.tilt(15)
+        for clip in ([0, 0, 40, 40], [0, 0, 720, 480] * 9):
+            self.scissoring, self.scissor = 1, clip
+            self.level()
+            self.assertEqual((self.scissoring, self.scissor), (1, clip))
+            self.assertFalse(self.pixels + self.rects)
+        self.scissoring, self.scissor = 0, []
+        self.tilt(15)
+        self.stock_icon(475, 110, 200, 101, 0x123456FF)
+        self.stock_icon(300, 220, 40, 40, 0x00FF00FF)
+        self.level(choice=5)
+        self.level(choice=5)
+        for y in range(110, 211):
+            self.assertEqual(self.fb[y*720+475:y*720+675], [0x123456FF]*200)
+        for y in range(220, 260):
+            self.assertEqual(self.fb[y*720+300:y*720+340], [0x00FF00FF]*40)
+
+    def test_type_a_held_line_respects_stock_clip(self):
+        self.tilt(15)
+        self.level()
+        for enabled in (0, 1):
+            clip = [0, 0, 720, 480]
+            self.scissoring, self.scissor = enabled, clip
+            self.stock_icon(475, 110, 200, 101, 0x123456FF)
+            self.pixels.clear()
+            self.level()
+            self.assertEqual((self.scissoring, self.scissor), (enabled, clip))
+            self.assertFalse(self.pixels)
+            for y in range(110, 211):
+                self.assertEqual(self.fb[y*720+475:y*720+675], [0x123456FF]*200)
+
+    def test_type_a_both_image_stubs_preserve_portrait_bypass(self):
+        from unittest.mock import Mock, patch
+        from z30_extensions.assembly import assemble, constant
+        from z30_extensions.features.photo import focus_lock as fl
+
+        u = self.u
+        row, portrait = LVDESC + 128, LVDESC + 256
+        u.mem_write(row, struct.pack('<I', 5))
+        u.mem_write(portrait, struct.pack('<5I', 1, 0, 0, 7, 2))
+        u.mem_write(LVDESC, struct.pack('<I16x6H', 1, 228, 228, 246, 126, 474, 354))
+        u.mem_write(BUSY0, bytes([1]))
+        for off, ptr in ((0x5100, row), (0x5200, portrait)):
+            u.mem_write(LOAD + off, assemble(constant('r0', ptr) + 'bx lr;', LOAD + off, 16))
+        seen = []
+        def observe(uc, addr, size, data):
+            seen.append((uc.reg_read(UC_ARM_REG_R0), uc.reg_read(UC_ARM_REG_R1),
+                         struct.unpack('<I', uc.mem_read(portrait + 12, 4))[0]))
+        u.hook_add(UC_HOOK_CODE, observe, begin=LOAD+LEVEL, end=LOAD+LEVEL+1)
+        for banner in (True, False):
+            plan = Mock(overlay_available=banner, overlay_draw_extras=[], level_get=LOAD+0x5100)
+            plan.features = {'portrait_ui_control': dict(runtime_offset=16,
+                             functions={'portrait_get': hex(LOAD+0x5201)})}
+            plan.image.read.return_value = fl.DRAW_EXPECTED
+            offset = 0x6000 if banner else 0x6400
+            plan.alloc.side_effect = [LOAD+offset, LOAD+0x6200]
+            plan.put.side_effect = u.mem_write
+            with patch('z30_extensions.features.photo.focus_lock_glyphs.place', return_value=ATLAS), \
+                 patch.object(fl.ready_banner, 'hook_draw_call'):
+                fl.add_readout(plan, LOAD)
+            # The standalone hook returns through the displaced stock epilogue.
+            u.mem_write(STACK+0x5C, struct.pack('<I', RET | 1))
+            if banner:
+                self.call(offset, LVDESC)
+            else:
+                u.reg_write(UC_ARM_REG_R0, LVDESC)
+                u.reg_write(UC_ARM_REG_SP, STACK)
+                u.emu_start((LOAD + offset) | 1, RET, count=10000)
+                self.assertEqual(u.reg_read(UC_ARM_REG_SP), STACK + 0x60)
+            self.assertEqual(seen.pop(), (LVDESC, 21, 1))
+            self.assertEqual(u.mem_read(portrait+12, 4), struct.pack('<I', 7))
+            self.assertFalse(self.images + self.pixels + self.rects)
+
+    def test_type_a_partial_centre_and_paint(self):
+        self.tilt(0)
+        self.level()
+        self.assertEqual(self.fill, 0x4523)
+        self.assertEqual(self.paint_state, {0x1105: 0x1F01, 0xC1A0: 17})
+        self.stock_icon(246, 126, 228, 228, 0)
+        clips = [350, 237, 6, 6, 364, 237, 6, 6, 0, 0, 40, 40]
+        self.scissoring, self.scissor = 1, clips
+        self.pixels.clear()
+        before = self.fb.copy()
+        self.level()
+        changed = {divmod(i, 720)[1] for i, v in enumerate(self.fb) if v != before[i]}
+        self.assertEqual(changed, set(range(350, 356)) | set(range(364, 370)))
+        self.assertEqual((self.scissoring, self.scissor), (1, clips))
+        self.assertEqual(self.fill, 0x4523)
+        self.assertFalse(self.pixels)
+
+    def test_type_a_panel_layout(self):
+        from z30_extensions.features.portrait.layout import hist_box
+        for grip in (0, 1, 2):
+            graph = hist_box(grip, 288, 550, 192, 72) if grip else (475, 110, 200, 101)
+            battery = hist_box(grip, 2, 516, 60, 32) if grip else (2, 52, 60, 32)
+            for x, y, w, h in (graph, battery):
+                import math
+                angle = math.degrees(math.atan2(y+h//2-240, x+w//2-360))
+                self.accel_at(angle, 0)
+                self.stock_icon(x, y, w, h, 0x123456FF)
+                self.level(choice=5 | (grip << 3))
+                for row in range(y, y+h):
+                    self.assertEqual(self.fb[row*720+x:row*720+x+w], [0x123456FF]*w)
+                self.level(choice=0)
+
+    def test_type_a_line_is_whole_with_the_graph_on(self):
+        """Nothing is cut out for the graph or the battery (camera, 2026-12-22): only drawn pixels stay on top."""
+        import math
+        for angle in (33.7, 15, -15, -20, -27):
+            self.accel_at(angle, 0)
+            self.level(choice=5)
+            slope = math.tan(math.radians(angle))
+            for x in [*range(2, 244), *range(476, 718)]:
+                y = 240 + (x + 0.5 - 360) * slope
+                if 2 < y < 477:
+                    self.assertTrue(any(self.fb[(int(y) + d) * 720 + x] in (0xF8F8F8FF, 0x00F800FF)
+                                        for d in (-1, 0, 1)), (angle, x))
+            self.level(choice=0)
+
+    def test_type_a_reaches_the_screen_corners(self):
+        import math
+        for corner in ((719, 479), (0, 0), (0, 479), (719, 0)):
+            self.accel_at(math.degrees(math.atan2(corner[1] + .5 - 240, corner[0] + .5 - 360)), 0)
+            self.level()
+            changed = self.changed_outside()
+            for x, y in (corner, (719 - corner[0], 479 - corner[1])):
+                near = {(i, j) for i, j in changed if abs(i - x) < 3 and abs(j - y) < 3}
+                self.assertTrue(near, (corner, x, y))
+            self.level(choice=0)
+            self.assertFalse(self.changed_outside())
+
+    def test_type_a_slow_turn_moves_on_every_20_hz_update(self):
+        self.tilt(20)
+        self.level()
+        for i in range(1, 5):
+            self.clock(1000 + 50 * i)
+            self.tilt(20 + 0.5 * i)
+            before = self.changed_outside()
+            self.level()
+            self.assertNotEqual(self.changed_outside(), before, i)
+
+    def test_type_a_hysteresis(self):
+        for angle, green in ((0.4, True), (0.55, True), (0.7, False), (0.55, False)):
+            self.accel_at(angle, 0)
+            self.stock_attitude(angle, 0)
+            self.rects.clear()
+            self.level()
+            self.assertEqual(any(r[2] == HORIZON and r[4] == 0x00F800FF for r in self.rects), green)
+        for angle, y in ((44, 9), (45.4, 9), (46.5, 13), (44.8, 13)):
+            self.accel_at(angle, 5)
+            self.stock_attitude(angle, 5, 7)
+            self.rects.clear()
+            self.level()
+            self.assertEqual([r[1] for r in self.rects if r[2] == 29], [y, y])
+        for pitch, visible in ((54, True), (55.3, True), (56, False), (55.3, False), (54.9, True)):
+            self.accel_at(0, pitch)
+            self.stock_attitude(0, pitch)
+            self.rects.clear()
+            self.level()
+            self.assertEqual(bool(self.rects), visible)
+
+    def test_type_a_no_reading_and_calibrated_hide(self):
+        self.accel(0, 0, 0)
+        self.level()
+        self.assertFalse(self.rects + self.pixels)
+        self.accel_at(0, 55.7)
+        self.stock_attitude(0, 51)
+        self.level()
+        self.assertTrue(self.ours())
+
+    def test_type_a_roll_and_unrelated_pixel(self):
+        for i, angle in enumerate((42.5, 42.8, 43.1, 90, 135, 179, 225, 315, 0)):
+            self.clock(1000 + i * 200)
+            self.rects.clear()
+            self.tilt(angle)
+            self.stock_attitude(-angle, 0)
+            self.level()
+            self.assertEqual(sum(r[2:4] == (HORIZON, 2) for r in self.rects), 2)
+        self.stock_icon(30, 235, 1, 1)
+        self.pixels.clear()
+        self.clock(3200)
+        self.level()
+        self.assertFalse([p for p in self.pixels if p[0] == 'write'])
+        self.level(choice=0)
+        self.assertEqual(self.changed_outside(), {(30, 235)})
+
+    def test_type_a_stock_white_over_line_and_full_repaint(self):
+        self.tilt(27)
+        self.level()
+        self.assertIn(0xF8F8F8FF, self.fb[398*720+30:398*720+70])
+        self.stock_icon(30, 390, 40, 30, 0xFFFFFFFF)
+        self.level(choice=0)
+        for y in range(390, 420):
+            self.assertEqual(self.fb[y*720+30:y*720+70], [0xFFFFFFFF]*40)
+        self.level()
+        self.u.mem_write(BUSY1, bytes([1]))
+        self.other_image()
+        self.fb = [0] * (720 * 480)
+        self.u.mem_write(BUSY1, bytes([0]))
+        self.pixels.clear()
+        self.level()
+        self.assertFalse([p for p in self.pixels if p[0] == 'write'])
+        self.assertTrue(self.pixels)
+
+    def test_type_a_full_clear_retires_same_colour_snapshot(self):
+        self.tilt(0)
+        self.level()
+        rect = LVDESC + 128
+        for target, busy, w, kind, clip in ((1,0,720,0,0), (2,1,720,0,0), (2,0,719,0,0),
+                                            (2,0,720,1,0), (2,0,720,0,1)):
+            self.u.mem_write(TARGET, bytes([target]))
+            self.u.mem_write(BUSY0, bytes([busy]))
+            self.scissoring, self.scissor = clip, [0, 0, 20, 20]
+            self.u.mem_write(rect, struct.pack('<7I', 0, 0, w, 480, 0, kind, 0))
+            self.call(24, rect)
+        self.scissoring = 0
+        self.level(choice=0)
+        self.assertFalse(self.changed_outside())
+        self.level()
+        self.pixels.clear()
+        self.call(24, rect)
+        self.fb = [0] * (720*480)
+        self.stock_icon(10, 239, 100, 2, 0x00F800FF)
+        self.level(choice=0)
+        self.assertFalse(self.pixels)
+        self.assertEqual(self.fb[239*720+10:239*720+110], [0x00F800FF]*100)
+
+    def test_type_a_allocation_failure(self):
+        self.call(STATE)
+        self.pool = 0
+        self.assertEqual(self.level(), 0)
+        self.assertEqual(self.call(LEVEL, 0, 1), 0)
+        self.assertFalse(self.pixels + self.rects)
+
     def test_type_a_replaces_the_stock_level(self):
         import math
         self.call(STATE)
         self.tilt(10)                                                  # rolled 10 deg left
         self.assertEqual(self.level(), 1)                              # the stock image is skipped
-        self.assertIn((246, 126, 228, 228, 0, 0x2000), self.rects)     # v99b: the stock box cleared (SRC)
+        self.assertNotIn((246, 126, 228, 228, 0, 0x2000), self.rects)
         inks = [r[4] for r in self.ours()]
-        self.assertIn(0xFFFFFFFF, inks)                                # the horizon: white (not level), the "+"
-        self.assertIn(0x00FF00FF, inks)                                # the pitch dashes: green (pitch 0)
+        self.assertIn(0xF8F8F8FF, inks)                                # the horizon: white (not level), the "+"
+        self.assertIn(0x00F800FF, inks)                                # the pitch dashes: green (pitch 0)
         self.assertNotIn(0, inks)                                      # never a clear to transparent
         a = math.radians(10)
-        m = self.loaded[0]
+        m = self.loaded[1]
         self.assertAlmostEqual(m[0], math.cos(a), places=3); self.assertAlmostEqual(m[1], -math.sin(a), places=3)
         self.assertEqual((m[6], m[7]), (360.0, 240.0))
         self.assertEqual(self.matrix, [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0])   # restored
@@ -469,13 +743,13 @@ class FocusLockPayloadTest(unittest.TestCase):
         for _, x, y, w, h, stride, fmt, buf in reads:
             self.assertTrue(0 <= x and x + w <= 720 and 0 <= y and y + h <= 480 and 0 < w * h <= 6000)
             self.assertEqual((stride, fmt), (w * 4, 1))
-        # everything drawn outside the stock box lies in a saved box, and the horizon reaches 420 px
+        # everything drawn outside the stock box lies in a saved box, and the horizon passes 420 px
         for px, py in self.changed_outside():
             self.assertTrue(any(x <= px < x + w and y <= py < y + h for x, y, w, h in boxes), (px, py))
         for side in (-1, 1):
             px, py = 360 + side * 415 * math.cos(a), 240 - side * 415 * math.sin(a)
             if 0 <= px < 720 and 0 <= py < 480:
-                self.assertEqual(self.fb[int(py) * 720 + int(px)], 0xFFFFFFFF, (px, py))
+                self.assertEqual(self.fb[int(py) * 720 + int(px)], 0xF8F8F8FF, (px, py))
         # near level the horizon takes few boxes (each read stalls the GPU)
         self.pixels = []; self.tilt(0.5)
         self.assertEqual(self.level(), 1)
@@ -502,16 +776,16 @@ class FocusLockPayloadTest(unittest.TestCase):
         boxes = {p[1:5] for p in self.pixels if p[0] == 'read'}
         before = self.outside()
         self.pixels = []; self.rects = []
-        self.tilt(3.05)                                                # noise: under LV_STILL
+        self.tilt(3.05, pitch=1500)                                    # noise under LV_STILL + pitch change
         self.assertEqual(self.level(), 1)
-        self.assertEqual([p for p in self.pixels if p[0] == 'write'], [])
-        self.assertEqual(sorted(p[1:5] for p in self.pixels), sorted(boxes))    # one read per box
+        self.assertEqual(self.pixels, [])                              # zero GPU readbacks within LV_CHECK_MS
         self.assertTrue(self.ours())                                   # drawn again, scissored to the stock box
         self.assertEqual(self.outside(), before)
         self.assertEqual((self.scissoring, self.scissor), (0, []))      # the scissor put back
-        # an icon over the outer horizon since: the full path, which keeps the icon
+        # an icon over the outer horizon since: detected on the periodic LV_CHECK_MS check, keeps the icon
         self.stock_icon(20, 225, 20, 30)
         self.pixels = []
+        self.clock(1600)
         self.assertEqual(self.level(), 1)
         self.assertTrue([p for p in self.pixels if p[0] == 'read' and p[1:5] in boxes])
         self.assertEqual(self.fb[230 * 720 + 25], 0x12345678)
@@ -597,14 +871,14 @@ class FocusLockPayloadTest(unittest.TestCase):
         self.assertEqual(self.level(), 1)
         self.assertAlmostEqual(self.horizon_angle(), 0.6, delta=0.02)     # the matrix: ours = atan2(y, x)
         inks = [r[4] for r in self.ours()]
-        self.assertNotIn(0x00FF00FF, inks)                             # neither level within 0.5 deg
+        self.assertNotIn(0x00F800FF, inks)                             # neither level within 0.5 deg
         # and the other way: the raw accelerometer 0.6 deg off, the stock level: green
         self.rects = []; self.loaded = []
         self.tilt(0.6); self.accel(16384, 172, -172)
         self.stock_attitude(0.0, 0.0, portrait_pitch=37)        # (the portrait angle is noise when level)
         self.assertEqual(self.level(), 1)
         self.assertAlmostEqual(self.horizon_angle(), 0.0, delta=0.02)
-        self.assertEqual(sum(r[4] == 0x00FF00FF for r in self.ours()), 4)   # both horizon halves and both pitch dashes: green
+        self.assertEqual(sum(r[4] == 0x00F800FF for r in self.ours()), 4)   # both horizon halves and both pitch dashes: green
         # 12 deg left, pitch 5 deg lens down (the accelerometer about the same): rotated, dashes moved by 10 px
         self.rects = []; self.loaded = []
         self.accel_at(-11, 4.2)
@@ -612,7 +886,7 @@ class FocusLockPayloadTest(unittest.TestCase):
         self.assertEqual(self.level(), 1)
         self.assertAlmostEqual(self.horizon_angle(), -12, delta=0.02)
         self.assertAlmostEqual(self.loaded[0][0] ** 2 + self.loaded[0][1] ** 2, 1.0, delta=1e-3)
-        dashes = [r for r in self.ours() if r[2] == 46 - 17 and r[4] == 0xFFFFFFFF]
+        dashes = [r for r in self.ours() if r[2] == 46 - 17 and r[4] == 0xF8F8F8FF]
         self.assertTrue(dashes and all(r[1] == 10 - 1 for r in dashes), dashes)
         # portrait (roll 90): the pitch is the third angle; green at 90 deg exactly
         self.rects = []; self.loaded = []
@@ -620,9 +894,9 @@ class FocusLockPayloadTest(unittest.TestCase):
         self.stock_attitude(90, 40, portrait_pitch=-3)
         self.assertEqual(self.level(), 1)
         self.assertAlmostEqual(abs(self.horizon_angle()), 90, delta=0.02)
-        dashes = [r for r in self.ours() if r[2] == 46 - 17 and r[4] in (0xFFFFFFFF, 0x00FF00FF)]
+        dashes = [r for r in self.ours() if r[2] == 46 - 17 and r[4] in (0xF8F8F8FF, 0x00F800FF)]
         self.assertTrue(dashes and all(r[1] == -6 - 1 for r in dashes), dashes)
-        self.assertIn(0x00FF00FF, [r[4] for r in self.ours()])
+        self.assertIn(0x00F800FF, [r[4] for r in self.ours()])
         # straight up: hidden
         self.rects = []; self.pixels = []
         self.accel_at(0, -79)

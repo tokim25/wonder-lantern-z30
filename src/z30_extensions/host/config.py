@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LicenseRef-Wonder-Lantern-Community
 # Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 # See licenses/Wonder-Lantern.txt and THIRD_PARTY_NOTICES.md.
 """Host reader/writer for the unified camera settings file (Z30/WL.CFG).
 
@@ -33,6 +34,7 @@ BUF_BYTES = 800  # >= MAX_BYTES + 1, 8-byte aligned
 
 KNOWN_TAGS = {
     0x31534C57: 'shutter-sound',
+    0x31465357: 'soft-focus',
     0x32414C57: 'aspect-profiles',
     0x33475957: 'gyro-evr',
     0x314E4C57: 'nef-menu',
@@ -44,11 +46,18 @@ KNOWN_TAGS = {
     0x314D4957: 'imenu-page2 (page 1)',
     0x314C5057: 'photo-lut (v1)',
     0x324C5057: 'photo-lut',
+    0x31504E57: 'cloud-color',
+    0x314C4357: 'color-mode',
     0x315A4C57: 'photo-zebra',
     0x31564C57: 'portrait-ui',
     0x31544C57: '3d-tracking',
     0x31424C57: 'bitrate-slowmo-uncap',
     0x31574C57: 'wireless-research',
+    0x31435057: 'pre-capture',
+    0x31504C57: 'live-photo',
+    0x31484C57: 'subject-shield',
+    0x31524C57: 'track-recover',
+    0x314A4C57: 'af-jump-confirm',
 }
 
 

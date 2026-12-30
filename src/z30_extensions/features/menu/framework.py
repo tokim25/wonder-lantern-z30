@@ -1,35 +1,36 @@
 # SPDX-License-Identifier: LicenseRef-Wonder-Lantern-Community
 # Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 # See licenses/Wonder-Lantern.txt and THIRD_PARTY_NOTICES.md.
 """The extension menu framework: one entry row in the stock setup menu, a root
 page listing the feature pages, an error popup, native direct rows in the photo
 and movie shooting menus, and the state block every page lives in.
 
-Feature pages register through `add(...)`; the shutter sound is an optional
-part (`sound=True`) that adds its own pages and audio hooks. Without it the
-root page lists only the feature pages and no sound buffers are allocated.
-
-Allocation order: with the sound present, functions, texts and tables are
-allocated in the same order as before the framework was split from the sound
-(SLOT_ORDER, TEXT_ORDER), so those builds stay byte for byte identical.
+Feature pages are declarations (menu/page.py ListPage) and register through
+`add(...)`, the shutter sound's too (`sound=True`), which also adds the audio
+hooks; without it no sound buffers are allocated.
 """
 import itertools
 import struct
 from ...assembly import assemble, constant, invoke, jump
 from .layout import *
 from .slots import BLOCKS, check_refresh, shared
+from . import scroll
+from .page import ListPage
 
 # The root page lists these categories in order (docs/menu-layout.md). A category
 # whose build has one member puts that member straight on the root; an empty one
 # is left out; a root that would hold a single category lists its members instead.
 # A None title marks a member that is always a root row (the sound's own group page).
-CATEGORIES = (('photo', 'Photo', ('aspect', 'zebra', 'nef', 'isodbl')),
-              ('effects', 'Image effects', ('plut', 'plutst', 'soft', 'skin', 'grain', 'stamp')),
-              ('focus', 'Focus & display', ('trk3d', 'afcol', 'aftrk', 'aarm', 'flock', 'level', 'cdisp', 'portrait')),
+# The tracking box (aarm, experimental auto-arm) is the last row of Photo.
+CATEGORIES = (('photo', 'Photo', ('aspect', 'zebra', 'nef', 'isodbl', 'jumpcf', 'precap', 'live', 'aarm')),
+              ('effects', 'Image effects', ('plut', 'plutst', 'np3', 'soft', 'skin', 'grain', 'stamp')),
+              ('focus', 'Focus & display', ('trk3d', 'afcol', 'aftrk', 'flock', 'level', 'cdisp', 'rednight', 'star', 'portrait')),
               ('video', 'Video', ('bitrate', 'gyro')),
               ('sound', None, ('sound',)),
               ('net', None, ('netpr',)),     # v96: network priority, always a root row
-              ('lab', 'Experimental', ('modules', 'mods')))
+              # The subject shield and track recovery are not tested on a camera yet, and full's focus page has no row left.
+              ('lab', 'Experimental', ('modules', 'mods', 'shield', 'trkrec')))
 # Each category page keeps one page number and one title slot whatever the build holds.
 CATEGORY_PAGES = dict(photo=970, focus=971, video=972, lab=973, effects=985)
 CATEGORY_TITLE_SLOTS = dict(
@@ -46,31 +47,38 @@ STATUS_INDEX = 974
 # The status page only shows information: no row opens a page or changes a setting
 # (2026-11-25; the feature values are on the category pages).
 STATUS_FEATURES = ()
-STATUS_ROWS = ('card', 'host', 'version', 'features', 'settings', 'copyright', 'project')
+# Project, author and repository come first, so they are on the first screen.
+STATUS_ROWS = (
+    'project', 'copyright', 'github',
+    'card', 'version', 'features', 'settings',
+    'battery', 'focal', 'temp', 'uptime',
+    'pool', 'ui_state', 'log_export', 'log_auto',
+    'host',
+)
 STATUS_SLOTS = tuple(base + i for name in ('status', 'status2', 'status3')
                      for base, size in [BLOCKS[name]] for i in range(size))
 STATUS_TITLE_SLOT, STATUS_ROOT_VALUE_SLOT = STATUS_SLOTS[:2]
-# Original 4 rows keep their dedicated low slots; the 3 info rows (host, copyright, project)
-# take 6 slots of the shared pool choice6 (Focus limit / skin softening labels). Pool slots
-# are written only while their page draws: STATUS_SHARED_ROWS are written by status_info,
-# which the Status page's draw (render) and its root row run, never by the global refresh.
-STATUS_SHARED_ROWS = ('host', 'copyright', 'project')
-_STATUS_SHARED = shared('choice6', 'status')[1:7]
-STATUS_LABEL_SLOTS = {
-    'card': STATUS_SLOTS[2], 'version': STATUS_SLOTS[3],
-    'features': STATUS_SLOTS[4], 'settings': STATUS_SLOTS[5],
-    'host': _STATUS_SHARED[0], 'copyright': _STATUS_SHARED[1], 'project': _STATUS_SHARED[2],
-}
-STATUS_VALUE_SLOTS = {
-    'card': STATUS_SLOTS[6], 'version': STATUS_SLOTS[7],
-    'features': STATUS_SLOTS[8], 'settings': STATUS_SLOTS[9],
-    'host': _STATUS_SHARED[3], 'copyright': _STATUS_SHARED[4], 'project': _STATUS_SHARED[5],
-}
+# Scrolling 8-row screen ring: screen rows 0..3 keep the 8 dedicated low slots;
+# screen rows 4..7 take 8 slots of the shared pool choice6 (266..273). Pool slots
+# are written only while the Status page opens, draws or scrolls, never by the global refresh.
+_STATUS_SHARED = shared('choice6', 'status')[1:9]
+STATUS_SCREEN_LABELS = (*STATUS_SLOTS[2:6], *_STATUS_SHARED[:4])
+STATUS_SCREEN_VALUES = (*STATUS_SLOTS[6:10], *_STATUS_SHARED[4:8])
+STATUS_SHARED_ROWS = tuple(row for i, row in enumerate(STATUS_ROWS) if i % MAX_ROWS >= 4)
+STATUS_LABEL_SLOTS = {row: STATUS_SCREEN_LABELS[i % MAX_ROWS] for i, row in enumerate(STATUS_ROWS)}
+STATUS_VALUE_SLOTS = {row: STATUS_SCREEN_VALUES[i % MAX_ROWS] for i, row in enumerate(STATUS_ROWS)}
+# (label right, value left) of screen rows whose longest value needs more than the usual 330 px
+# (about 20 px a character): "Wonder Lantern Z30" and "CaCl2 & contributors". The rows of the
+# next screen use the same boxes, so "Focal length" and "Temp LSB" must still fit on the left.
+STATUS_COLUMNS = {0: (330, 334), 1: (288, 292)}
 STATUS_TEXTS = dict(
     title='Status', card='Card file', host='Host', version='Version',
-    features='Features', settings='Settings', copyright='Copyright', project='Project',
+    features='Features', settings='Settings', copyright='Copyright', project='Project', github='GitHub',
+    battery='Battery', focal='Focal length', temp='Temp LSB', uptime='Uptime',
+    pool='Image pool', ui_state='UI / View', log_export='Export log', log_auto='Auto log',
     loaded='Loaded', check='Check', built_in='Built in',
     saved='Saved', not_saved='Not saved', normal='Normal',
+    ready='Ready', failed='Failed', inactive='Inactive', off='OFF', on='ON',
 )
 # Load state the resident loader leaves in its cell (card_loader.CELL): DONE | code << 8.
 CARD_LOADED = 0x8000 | 1 << 8
@@ -98,8 +106,7 @@ SLOT_ORDER = ('get', 'cas', 'validate', 'convert', 'load', 'start', 'stop', 'tri
               'config', 'data', 'shot', 'ensure', 'labels', 'render', 'action', 'row', 'getter', 'route',
               'setup_init', 'show_error', 'save_settings', 'restore_settings', 'settings_close',
               'dismiss_error', 'page_return', 'touch_page', 'rescale')
-TEXT_ORDER = ('entry', 'title', 'volume', 'enable', 'file', 'preview', 'reload', 'off', 'on', 'none',
-              'root', 'one', 'two', 'three', 'four', 'empty', 'current', 'missing', 'read', 'invalid', 'close',
+TEXT_ORDER = ('entry', 'title', 'empty', 'current', 'missing', 'read', 'invalid', 'close',
               'busy', 'queue', 'audio', 'ok', 'save')
 FRAMEWORK_TEXTS = dict(entry='Extensions', title='Extensions', empty='', current='*', ok='OK',
                        save='Settings not saved')
@@ -119,8 +126,8 @@ def menu_paths(group, categories, category_ids, by_key):
     if group.get('status'):
         paths['status'] = [dict(page=PAGE_INDEX, row=group['status']['root_row'],
                                 control_id=category_ids['status'], opens=STATUS_INDEX)]
-    for key in list(by_key) + (['sound'] if 'sound' in group['order'] else []):
-        target = by_key[key]['index'] if key in by_key else SOUND_GROUP_INDEX
+    for key in by_key:
+        target = by_key[key]['index']
         cat = next((c for c in categories if key in c['members']), None)
         if cat:
             paths[key] = [dict(page=PAGE_INDEX, row=cat['root_row'], control_id=category_ids[cat['key']], opens=cat['index']),
@@ -141,10 +148,10 @@ def seed_record(plan, menu_object, callback, name):
         plan.edit(record, struct.pack('<I', callback | 1), name)
 
 
-def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=False, aspect=False, zebra=False, stamp=False, grain=False, plut=False, soft=False, skin=False, portrait=False, nef=False, gyro=False, trk3d=False, afcol=False, aftrk=False, aarm=False, flock=False, netpr=False, level=False, cdisp=False, isodbl=False, fnkey=False, imenu=False, wireless=False, aspect_trace=False, aspect_border=False, aspect_border_diagnostic=False, aspect_border_lease=False, aspect_mask=False, aspect_mask_trial=False, aspect_native_lv=False, precapture_probe=False, cmos_dump=False, cmos_trace=False, cmos_spi=False, cmos_window=False, lut_sd=False, lut_cube_text=None, lut_size=17,
-        build_tag='dev', resident_id=None, feature_count=None):
-    if aarm and (modules or mods):
-        raise ValueError('The tracking box borrows the module host text slots: no module_host or Mods page with auto-arm')
+def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=False, aspect=False, zebra=False, stamp=False, grain=False, plut=False, soft=False, skin=False, portrait=False, nef=False, gyro=False, trk3d=False, afcol=False, aftrk=False, aarm=False, flock=False, netpr=False, level=False, cdisp=False, rednight=False, star=False, isodbl=False, shield=False, trkrec=False, jumpcf=False, fnkey=False, imenu=False, wireless=False, aspect_trace=False, aspect_border=False, aspect_border_diagnostic=False, aspect_border_lease=False, aspect_mask=False, aspect_mask_trial=False, aspect_native_lv=False, precapture_probe=False, precapture=False, cmos_dump=False, cmos_trace=False, cmos_spi=False, cmos_window=False, live_photo=False, lut_sd=False, lut_cube_text=None, lut_size=17,
+        build_tag='dev', resident_id=None, feature_count=None, native_og=False, open_gate=False):
+    if aarm and mods:
+        raise ValueError('The tracking box and the card Mods page use the same page number: choose one')
     if cdisp and level:
         raise ValueError('Custom DISP replaces the standalone Level type page: choose one')
     if lut_sd and (wireless or bitrate or precapture_probe):
@@ -156,14 +163,18 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
     cmos_dump = cmos_dump or cmos_trace or cmos_spi or cmos_window
     if cmos_dump and (wireless or bitrate or precapture_probe or lut_sd):
         raise ValueError('CMOS data dump needs the independent experimental page slot')
+    if (precapture or live_photo) and not getattr(plan, 'card', False):
+        raise ValueError('Pre-capture and Live Photo need a card build')
+    if open_gate and cmos_dump:
+        raise ValueError('Open gate and the CMOS research pages are the same code: choose one')
     if wireless and bitrate:
         raise ValueError('Wireless research menu and bitrate menu currently share one owned page slot')
     if mods and modules:
         raise ValueError('The card Mods page and the research SD module host share one text slot block')
     bitrate = bitrate or wireless or precapture_probe or lut_sd or cmos_dump
     # A menu tab is always grouped, so its root has the status page even without feature pages.
-    grouped = bool(menu_tab or modules or mods or bitrate or aspect or zebra or fnkey or imenu or stamp or grain or plut or soft or skin or portrait or nef or gyro or trk3d or afcol or aftrk or aarm or flock or netpr or level or cdisp or isodbl)
-    if not (sound or grouped):
+    grouped = bool(sound or menu_tab or modules or mods or bitrate or aspect or zebra or fnkey or imenu or stamp or grain or plut or soft or skin or portrait or nef or gyro or trk3d or afcol or aftrk or aarm or flock or netpr or level or cdisp or rednight or star or isodbl or shield or trkrec or precapture or live_photo or open_gate)
+    if not grouped:
         raise ValueError('The extension menu needs the shutter sound or at least one feature page')
     if sound:
         from ..sound import shutter_sound
@@ -205,11 +216,22 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
                      route=sizes['route'] + 64, action=sizes['action'] + 128)
     if soft:
         sizes.update(ensure=sizes['ensure'] + 128, getter=sizes['getter'] + 64,
-                     route=sizes['route'] + 64, action=sizes['action'] + 128)
+                     route=sizes['route'] + 64, action=sizes['action'] + 128,
+                     render=sizes['render'] + 64)
     if skin:
         sizes.update(ensure=sizes['ensure'] + 128, getter=sizes['getter'] + 64,
                      route=sizes['route'] + 64, action=sizes['action'] + 128)
+    if star:
+        sizes.update(ensure=sizes['ensure'] + 128, getter=sizes['getter'] + 64,
+                     route=sizes['route'] + 64, action=sizes['action'] + 128,
+                     labels=sizes['labels'] + 64, render=sizes['render'] + 64)
+    if rednight:
+        sizes.update(ensure=sizes['ensure'] + 128, getter=sizes['getter'] + 64,
+                     route=sizes['route'] + 64, action=sizes['action'] + 128)
     if fnkey:
+        sizes.update(ensure=sizes['ensure'] + 128, getter=sizes['getter'] + 64,
+                     route=sizes['route'] + 64, action=sizes['action'] + 128)
+    for _ in filter(None, (precapture, live_photo, open_gate, shield, trkrec, jumpcf)):
         sizes.update(ensure=sizes['ensure'] + 128, getter=sizes['getter'] + 64,
                      route=sizes['route'] + 64, action=sizes['action'] + 128)
     if imenu:
@@ -223,23 +245,32 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
         sizes.update(ensure=sizes['ensure'] + 256, getter=sizes['getter'] + 128,
                      route=sizes['route'] + 128, action=sizes['action'] + 256,
                      render=sizes['render'] + 64)
+    # The draw dispatch of the pages (menu/ui.py page_draw).
+    sizes.update(render=sizes['render'] + 640)
+    has_picker = bool(sound or zebra or soft or grain or stamp or gyro or cdisp or cmos_window or precapture or live_photo or shield or trkrec or jumpcf)
+    if has_picker:
+        sizes.update(ensure=sizes['ensure'] + 128, getter=sizes['getter'] + 64,
+                     route=sizes['route'] + 64, action=sizes['action'] + 128,
+                     render=sizes['render'] + 64)
     # Research builds keep their single-purpose page inside the custom menu only.
-    present = {key for key, on in dict(modules=modules, mods=mods, bitrate=bitrate, aspect=aspect, zebra=zebra, fnkey=fnkey, stamp=stamp, grain=grain, plut=plut, plutst=plut, soft=soft, skin=skin,
-               portrait=portrait, nef=nef, gyro=gyro, trk3d=trk3d, afcol=afcol, aftrk=aftrk, aarm=aarm, flock=flock, netpr=netpr, level=level, cdisp=cdisp, isodbl=isodbl, sound=sound and grouped).items() if on}
+    present = {key for key, on in dict(modules=modules, mods=mods, bitrate=bitrate, aspect=aspect, zebra=zebra, fnkey=fnkey, stamp=stamp, grain=grain, plut=plut, plutst=plut, np3=plut, soft=soft, skin=skin,
+               portrait=portrait, nef=nef, gyro=gyro, trk3d=trk3d, afcol=afcol, aftrk=aftrk, aarm=aarm, flock=flock, netpr=netpr, level=level, cdisp=cdisp, rednight=rednight, star=star, isodbl=isodbl, shield=shield, trkrec=trkrec, jumpcf=jumpcf, precap=precapture, live=live_photo, og=open_gate, sound=sound).items() if on}
     root_keys, categories = root_layout(present) if grouped else ([], [])
     card = bool(getattr(plan, 'card', False))
     status = None
     if grouped:
+        from . import diag
         # Card builds show the loader's result and the resident id; flash builds have neither.
         system = STATUS_ROWS
         status = dict(key='status', title=STATUS_TEXTS['title'], index=STATUS_INDEX, title_slot=STATUS_TITLE_SLOT,
                       system=system, members=tuple(k for k in STATUS_FEATURES if k in present), card=card,
                       banner_debug=getattr(plan, 'banner_debug', None))
         root_keys = ['status'] + list(root_keys)
-        sizes.update(ensure=sizes['ensure'] + 64, getter=sizes['getter'] + 48, route=sizes['route'] + 32,
+        sizes.update(ensure=sizes['ensure'] + 96, getter=sizes['getter'] + 48, route=sizes['route'] + 64,
                      action=sizes['action'] + 128 + 64 * len(status['members']),
-                     labels=sizes['labels'] + 640, show_error=sizes['show_error'] + 32,
-                     render=sizes['render'] + 32, status_info=192)
+                     labels=sizes['labels'] + 384, show_error=sizes['show_error'] + 64,
+                     render=sizes['render'] + 64, status_info=96, rows_build_hook=320)
+        sizes.update(diag.SIZES)
     if categories:
         n = len(categories)
         members = sum(len(cat['members']) for cat in categories)
@@ -248,8 +279,9 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
                      labels=sizes['labels'] + 32 * n)
     native_menus = () if wireless or lut_sd or precapture_probe or cmos_dump else tuple(
         menu for menu in NATIVE_MENUS if any(dict(aspect=aspect, zebra=zebra, portrait=portrait, stamp=stamp, bitrate=bitrate, trk3d=trk3d, afcol=afcol, aftrk=aftrk)[key] for key in menu[3]))
+    if native_menus or cmos_window or open_gate:
+        sizes.update(row=1024)
     if native_menus:
-        sizes.update(row=768)
         for name, _, _, keys in native_menus:
             sizes[f'select_{name}'] = 128
             sizes[f'init_{name}'] = 128
@@ -262,14 +294,12 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
         from ..photo.film_grain_ui import TITLE
         plan.feature_labels = getattr(plan, 'feature_labels', ()) + (TITLE,)
     text_resources = ui_text.prepare(plan, f)
-    own_indexes = [PAGE_INDEX] + ([FILES_INDEX, SWITCH_INDEX] if sound else []) + [POPUP_INDEX]
+    own_indexes = [PAGE_INDEX, POPUP_INDEX]
     tables = {i: plan.alloc(bytes(32)) for i in own_indexes}
     metas = {i: plan.alloc(bytes(28)) for i in own_indexes}
     texts = dict(FRAMEWORK_TEXTS)
     if sound:
         texts.update(shutter_sound.TEXTS)
-        if grouped:
-            texts['entry'] = texts['title'] = 'Extensions'
     strings = {key: text_resources.alloc(texts[key]) for key in TEXT_ORDER if key in texts}
     for cat in categories:
         strings[f"category_{cat['key']}"] = text_resources.alloc(cat['title'])
@@ -280,14 +310,13 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
         status['strings']['version_value'] = text_resources.alloc(build_tag)
         status['features'] = total = feature_count if feature_count is not None else len(present)
         status['strings']['features_value'] = text_resources.alloc(f'{total} features', (f'{total} 项', f'{total} 項'))
-        status['strings']['copyright_value'] = text_resources.alloc('(c) 2026 CaCl2')
+        status['strings']['copyright_value'] = text_resources.alloc('CaCl2 & contributors')
         status['strings']['project_value'] = text_resources.alloc('Wonder Lantern Z30')
+        status['strings']['github_value'] = text_resources.alloc('WonderLantern')
         status['string'] = status['strings']['title']
     if sound:
-        parts = shutter_sound.prepare(plan, text_resources, strings, grouped)
+        sound_paths = shutter_sound.prepare(plan)
     errors = plan.alloc(struct.pack('<9I', *[strings.get(k, strings['empty']) for k in ERROR_KEYS]))
-    if sound:
-        parts.update(shutter_sound.prepare_ids(plan))
     # Settings is a child of the native tab container. Returning to the
     # settings object directly skips reconstruction of the shared sidebar.
     # Match native settings leaf pages by parenting to that container.
@@ -311,7 +340,7 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
     cfg_lock_offset = cfg_buf_offset + config_store.BUF_BYTES
     allocation_size = cfg_lock_offset + 64
     cfg_paths = config_store.prepare(plan)
-    def register(key, module, rows, prefix=None, restore=(), value_slot=None, prepare=None, refresh_blocks=(),
+    def register(key, module, rows=None, prefix=None, restore=(), value_slot=None, prepare=None, refresh_blocks=(),
                  **options):
         """What the page's <prefix>_labels writes in the global refresh: its root label and value,
         plus every slot of REFRESH_BLOCKS (names in menu/slots.py BLOCKS) when it also rewrites its
@@ -319,19 +348,29 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
         in a shared pool or owned by another page fails the build; tests/test_menu_slot_pages.py
         runs each _labels and checks it writes nothing else."""
         nonlocal allocation_size
+        # A settings page is a declaration (menu/page.py ListPage); its module adds what it drives.
+        spec = module if isinstance(module, ListPage) else getattr(module, 'PAGE', module)
+        rows = rows or spec.ROWS
         declare(module.PAGE_INDEX)
         page = prepare() if prepare else module.prepare(plan, f, text_resources, allocation_size, **options)
-        value_slot = value_slot or module.CURRENT_SLOT
-        page.update(key=key, module=module, rows=rows, index=module.PAGE_INDEX, functions=prefix or key,
+        value_slot = value_slot or spec.CURRENT_SLOT
+        page.update(key=key, module=module, spec=spec, draw=getattr(spec, 'draw', None), rows=rows, index=module.PAGE_INDEX, functions=prefix or key,
                     restore=restore, template=child_templates[module.PAGE_INDEX],
-                    fd_offset=page.get('fd_offset', 4), root_slot=module.ROOT_SLOT,
+                    fd_offset=page.get('fd_offset', 4), root_slot=spec.ROOT_SLOT,
                     value_slot=value_slot,
-                    refresh_slots=(module.ROOT_SLOT, value_slot) + tuple(
+                    refresh_slots=(spec.ROOT_SLOT, value_slot) + tuple(
                         slot for name in refresh_blocks
                         for slot in range(BLOCKS[name][0], BLOCKS[name][0] + BLOCKS[name][1])))
         allocation_size = page['allocation_size']
         pages.append(page)
         return page
+    if has_picker:
+        from . import picker as pk
+        register('picker', pk, pk.ROWS,
+                 prepare=lambda: pk.prepare(plan, f, text_resources, allocation_size, metas[pk.PAGE_INDEX]))['draw'] = 'picker_page_labels'
+    if sound:
+        from ..sound import ui as snd
+        register('sound', snd, restore=('restore_settings',))
     if modules:
         from ..modules import host as mh
         register('modules', mh, 4, prefix='module', value_slot=mh.STATUS_SLOT,
@@ -340,8 +379,8 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
         # Card Core (Phase 4): the MODS.LST list and the page of the chosen mod.
         from ..card import mods_ui
         mods_list, mods_detail = mods_ui.prepare(plan, f, text_resources, allocation_size)
-        register('mods', mods_ui.LIST, mods_ui.LIST_ROWS, prepare=lambda: mods_list)
-        register('modsd', mods_ui.DETAIL, mods_ui.DETAIL_ROWS, prepare=lambda: mods_detail)
+        register('mods', mods_ui.LIST, mods_ui.LIST_ROWS, prepare=lambda: mods_list)['draw'] = 'mods_rows'
+        register('modsd', mods_ui.DETAIL, mods_ui.DETAIL_ROWS, prepare=lambda: mods_detail)['draw'] = 'modsd_rows'
         mods_detail['parent_offset'] = mods_list['page_offset']
     if bitrate:
         if lut_sd:
@@ -361,8 +400,9 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
         else:
             from ..video import bitrate_ui as bu
         video = register('bitrate', bu, getattr(bu, 'ROWS', 4 if wireless or lut_sd else 3), restore=('bitrate_restore',),
-                         refresh_blocks=('video',),
-                         **(dict(cube_text=lut_cube_text, size=lut_size) if lut_sd else {}))
+                         refresh_blocks=('video',) + getattr(bu, 'REFRESH_BLOCKS', ()),
+                         **(dict(cube_text=lut_cube_text, size=lut_size) if lut_sd else {}),
+                         **(dict(native_og=True) if native_og and cmos_window else {}))
         video['default'] = video.get('default', 2)
     if grain and aspect:
         # Both write into the NEF crd XMP block at its closing 0x101B86B4: the aspect gate
@@ -371,94 +411,128 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
         f['grain_crd'] = plan.alloc(bytes(CRD_HOOK_BYTES))
     if aspect:
         from ..aspect import ui as au
-        register('aspect', au, 7, restore=('aspect_restore', 'aspect_sync'), refresh_blocks=('aspect',), trace=aspect_trace,
+        register('aspect', au, restore=('aspect_restore', 'aspect_sync'), trace=aspect_trace,
                  border=aspect_border, border_diagnostic=aspect_border_diagnostic, border_lease=aspect_border_lease,
                  mask=aspect_mask, mask_trial=aspect_mask_trial, native_lv=aspect_native_lv)
-    if zebra:
-        from ..photo import zebra_ui as zu
-        register('zebra', zu, 2, restore=('zebra_restore',), refresh_blocks=('zebra',))
     if fnkey:
         # Experimental: which Fn button carries "Highlight display" (photo/fn_zebra.py). The
         # choice lives in the stock f2 lists; this page only holds the state and WL-FNKEY.CFG,
         # so it is in no category and no menu row opens it.
         from ..photo import fn_zebra as fk
-        register('fnkey', fk, fk.ROWS, restore=('fnkey_restore',), refresh_blocks=('fnkey', 'fnkey2', 'fnkey3'))
+        register('fnkey', fk, restore=('fnkey_restore',), star=star)
+    if star:
+        from ..liveview import starlight
+        register('star', starlight)
     if portrait:
         from ..portrait import menu as pm
-        register('portrait', pm, pm.ROWS, restore=('portrait_restore',), refresh_blocks=('portrait',))
+        register('portrait', pm, restore=('portrait_restore',))
+    if zebra:
+        from ..photo import zebra_ui as zu
+        register('zebra', zu, restore=('zebra_restore',))
     if stamp:
         from ..photo import date_stamp_ui as su
-        register('stamp', su, su.ROWS, restore=('stamp_restore',), refresh_blocks=('stamp',))
+        register('stamp', su, restore=('stamp_restore',))
     if grain:
         from ..photo import film_grain_ui as gr
-        register('grain', gr, gr.ROWS, restore=('grain_restore',), refresh_blocks=('grain',))
+        register('grain', gr, restore=('grain_restore',))
     if plut:
         from ..photo import photo_lut_ui as pl
         # The list rows are written while the page opens or draws (plut_rows), never in the
         # global refresh; the strength is its own row and page right under it.
         register('plut', pl, pl.ROWS, restore=('plut_restore',))['draw'] = 'plut_rows'
         from ..photo import photo_lut_strength_ui as pst
-        register('plutst', pst, pst.ROWS)
+        register('plutst', pst)
+        from ..photo import cloud_np3_ui as np3u
+        register('np3', np3u, np3u.ROWS, restore=('np3_restore', 'color_restore'))['draw'] = 'np3_rows'
     if soft:
         from ..photo import soft_focus_ui as sf
-        register('soft', sf, sf.ROWS, restore=('soft_restore',))
+        register('soft', sf, restore=('soft_restore',))
     if skin:
         from ..photo import skin_soften_ui as sk
-        register('skin', sk, sk.ROWS, restore=('skin_restore',))
+        register('skin', sk, restore=('skin_restore',))
     if nef:
         from ..nef import ui as nu
-        register('nef', nu, 3, restore=('nef_restore',), refresh_blocks=('nef',))
+        register('nef', nu, restore=('nef_restore',), refresh_blocks=('nef',))
     if gyro:
         from ..gyro import ui as gu
-        register('gyro', gu, gu.ROWS, restore=('gyro_restore',), refresh_blocks=('gyro',))
+        register('gyro', gu, restore=('gyro_restore',))
     if trk3d:
         # A direct row in the stock photo shooting menu, and a row of the focus category.
         from ..tracking3d import ui as fu
-        register('trk3d', fu, fu.ROWS, restore=('trk3d_restore',), refresh_blocks=('trk3d',))
+        register('trk3d', fu, restore=('trk3d_restore',))
     if afcol:
         # Also a direct photo-menu row and a row of the focus category.
         from ..photo import af_frame_colour_ui as au_col
-        register('afcol', au_col, au_col.ROWS, restore=('afcol_restore',), refresh_blocks=('afcol',))
+        register('afcol', au_col, restore=('afcol_restore',))
     if aftrk:
         # AF-C tracking: a direct photo-menu row and a row of the focus category.
         from ..photo import af_tracker_ui as at
-        register('aftrk', at, at.ROWS, restore=('aftrk_restore',))
+        register('aftrk', at, restore=('aftrk_restore',))
     if aarm:
-        # Tracking box (experimental auto-arm): a row of the focus category only.
+        # Tracking box (experimental auto-arm): a row of the photo category only.
         from ..photo import auto_arm_ui as aa
-        register('aarm', aa, aa.ROWS, restore=('aarm_restore',))
+        register('aarm', aa, restore=('aarm_restore',))
+    if shield:
+        # Subject shield (docs/subject-shield.md): OFF / ON, with the experimental rows (alone: a root row).
+        from ..photo import subject_shield_ui as ssu
+        register('shield', ssu, restore=('shield_restore',))
+    if trkrec:
+        # Track recovery (docs/track-recover.md): OFF / ON, next to the subject shield.
+        from ..photo import track_recover_ui as tru
+        register('trkrec', tru, restore=('trkrec_restore',))
+    if jumpcf:
+        # AF jump confirm (docs/af-jump-confirm.md): OFF / ON / Compare, in Photo (the focus page is full).
+        from ..photo import af_jump_confirm_ui as ajc
+        register('jumpcf', ajc, restore=('jumpcf_restore',))
     if flock:
         # Focus limit: a row of the focus category; the payload keeps its own file.
         from ..photo import focus_lock_ui as fl
-        register('flock', fl, fl.ROWS, entries=plan.focus_lock_entries)
+        register('flock', fl, entries=plan.focus_lock_entries)
     if level:
         # Level type (v98): Stock / Type A, a row of the focus category; focus-lock's payload draws it.
         from ..photo import level_ui as lu
-        register('level', lu, lu.ROWS, restore=('level_restore',))
+        register('level', lu, restore=('level_restore',))
     if cdisp:
         # Custom DISP (Z5-style per-DISP customization): root page + shared DISP 0..3 subpage.
         from ..liveview import custom_disp_ui as cdu
         cdisp_root, cdisp_detail = cdu.prepare(plan, f, text_resources, allocation_size)
-        register('cdisp', cdu.ROOT, cdu.ROOT_ROWS, restore=('cdisp_restore',),
-                 prepare=lambda: cdisp_root)['draw'] = 'cdisp_page_labels'
-        register('cdispd', cdu.DETAIL, cdu.DETAIL_ROWS,
-                 prepare=lambda: cdisp_detail)['draw'] = 'cdispd_page_labels'
+        register('cdisp', cdu.ROOT, restore=('cdisp_restore',),
+                 prepare=lambda: cdisp_root)
+        register('cdispd', cdu.DETAIL,
+                 prepare=lambda: cdisp_detail)
         cdisp_detail['parent_offset'] = cdisp_root['page_offset']
+    if rednight:
+        # Astro Red Night Mode: pure red LCD Output Y2R matrix (OFF / Red light / Dim red / Ultra-dim).
+        from ..liveview import red_night_ui as rnu
+        register('rednight', rnu, restore=('rednight_restore',))
     if isodbl:
         # ISO double press -> Auto ISO (v100): Enable / Disable, a row of the photo category.
         from ..photo import iso_double_click_ui as idu
-        register('isodbl', idu, idu.ROWS, restore=('isodbl_restore',))
+        register('isodbl', idu, restore=('isodbl_restore',))
+    if precapture:
+        # Pre-capture (docs/jpeg-precapture-queue.md): OFF / 3 / 5 frames, a row of the photo category.
+        from ..research import precapture_ui as pcu
+        register('precap', pcu, restore=('precap_restore',))
+    if live_photo:
+        # Live Photo (docs/live-photo.md): OFF / ON, a row of the photo category.
+        from ..research import live_photo_ui as lpu
+        register('live', lpu, restore=('live_restore',))
+    if open_gate:
+        # Open gate (docs/open-gate-32-readout.md): state only, its rows are in the stock frame size list.
+        from ..research import open_gate as og
+        register('og', og, og.ROWS, refresh_blocks=('open_gate',),
+                 prepare=lambda: og.prepare(plan, f, text_resources, allocation_size))
     if netpr:
         # Network priority (v96): always a root row; the IMU tick applies it.
         from ..connect import net_priority_ui as npu
-        register('netpr', npu, npu.ROWS, restore=('netpr_restore',))
+        register('netpr', npu, restore=('netpr_restore',))
     # State-only blocks: no page, only bytes after the pages and a restore call in ensure.
     states = []
     if imenu:
         # Experimental: the i menu's second page (photo/imenu_page2.py).
         from ..photo import imenu_page2 as ip
         states.append(ip.prepare_state(plan, f, allocation_size,
-                                       items=ip.built_items(aspect=aspect, grain=grain, plut=plut, stamp=stamp, soft=soft, skin=skin)))
+                                       items=ip.built_items(aspect=aspect, grain=grain, plut=plut, np3=plut, stamp=stamp, soft=soft, skin=skin)))
         allocation_size = states[-1]['allocation_size']
     by_key = {page['key']: page for page in pages}
     # Scan stock row IDs now: direct rows need theirs before the row hook assembles.
@@ -479,16 +553,16 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
             by_key[key]['direct'] = True
         native.append(dict(name=name, object=page_object, first_row=stock_rows, keys=present,
                            select=f'select_{name}', ids=tuple(itertools.islice(native_ids, len(present)))))
+    if cmos_window or open_gate:
+        # Open gate rows in the stock Frame size/frame rate list (research/cmos_window.py).
+        from ..research import cmos_window as cw
+        native.append(dict(name='framesize', object=cw.FRAME_PAGE, first_row=cw.FRAME_ROWS, keys=(),
+                           select='select_framesize', custom=True,
+                           ids=tuple(itertools.islice(native_ids, len(cw.OG_LABELS)))))
     group = None
     if grouped:
         order = list(root_keys)
-        if sound:
-            declare(SOUND_GROUP_INDEX)
-            group = dict(order=order, page_offset=allocation_size, allocation_size=allocation_size+44,
-                         template=child_templates[SOUND_GROUP_INDEX],
-                         labels={'sound': SOUND_GROUP_TITLE_SLOT}, values={'sound': ENABLED_VALUE_SLOT})
-        else:
-            group = dict(order=order, page_offset=None, allocation_size=allocation_size, labels={}, values={})
+        group = dict(order=order, allocation_size=allocation_size, labels={}, values={})
         for cat in categories:
             declare(cat['index'])
             cat.update(page_offset=group['allocation_size'], template=child_templates[cat['index']],
@@ -499,10 +573,12 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
         group['categories'] = categories
         if status:
             declare(STATUS_INDEX)
+            diag_offset = (group['allocation_size'] + 48 + 63) & ~63
             status.update(page_offset=group['allocation_size'], template=child_templates[STATUS_INDEX],
                           root_row=order.index('status'), first_id_word=plan.alloc(bytes(4)),
-                          flag_offset=group['allocation_size'] + 44)   # set once a settings save failed
-            group['allocation_size'] += 48
+                          flag_offset=group['allocation_size'] + 44,   # set once a settings save failed
+                          diag_offset=diag_offset)
+            group['allocation_size'] = diag_offset + diag.DIAG_STATE_BYTES
             group['labels']['status'], group['values']['status'] = STATUS_TITLE_SLOT, STATUS_ROOT_VALUE_SLOT
         group['status'] = status
         for page in pages:
@@ -532,23 +608,35 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
     for page in pages:      # what each page's _labels declares it writes (register refresh_slots)
         refresh.setdefault(page['key'], []).extend(slot for slot in page['refresh_slots'] if slot != EMPTY_SLOT)
     check_refresh(refresh)
-    codes = shutter_sound.code(plan, f, parts, anchor_table) if sound else {}
+    codes = shutter_sound.code(plan, f, sound_paths, anchor_table) if sound else {}
     codes.update(config_store.code(f, cfg_paths, cfg_buf_offset, cfg_lock_offset))
+    if status:
+        diag_data = diag.prepare_data(plan)
+        status_label_table = plan.alloc(struct.pack(
+            f'<{len(STATUS_ROWS)}I', *(status['strings'][k] for k in STATUS_ROWS)))
+        status_screen_slots = plan.alloc(struct.pack(
+            f'<{2 * MAX_ROWS}H', *STATUS_SCREEN_LABELS, *STATUS_SCREEN_VALUES))
+        codes.update(diag.build_code(
+            f, status, status['diag_offset'], diag_data, status_label_table, status_screen_slots))
+    # Screen-ring lists (menu/scroll.py): their row writers follow every stock window move.
+    row_writers = ([(STATUS_INDEX, 'status_rows')] if status else []) + [
+        (page['index'], page['draw']) for page in pages if page['rows'] > MAX_ROWS and page.get('draw')]
+    if row_writers:
+        codes['rows_build_hook'] = scroll.hook_code(f, row_writers)
     from .ui import ui_code
-    fragments = shutter_sound.fragments(f, strings, parts, child_templates, group) if sound else None
     codes.update(ui_code(f, strings, errors, anchor_table, template, child_templates, pages,
-                         sidebar_parent=setup_parent, group=group, sound=fragments,
+                         sidebar_parent=setup_parent, group=group,
                          popup_offset=popup_offset, allocation_size=cfg_lock_offset + 64,
                          states=states,
                          ensure_root=menu_tab))
     c = constant
     call = lambda name: invoke(f[name])
     owned_pages = own_indexes + [page['index'] for page in pages]
-    if grouped and sound:
-        owned_pages.append(SOUND_GROUP_INDEX)
     owned_pages += [cat['index'] for cat in categories] + ([STATUS_INDEX] if status else [])
     codes['row'] = ui_text.row_code(f, SETUP_OBJECT, ENTRY_ID, owned_pages, native)
     for menu in native:
+        if menu.get('custom'):
+            continue
         # Stock menu leaves parent to the tab container, whose current child is the
         # menu the row was opened from, so back and a confirmed choice both return there.
         for key in menu['keys']:
@@ -577,7 +665,10 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
     """
     code_sizes = {}
     for name, source in codes.items():
-        raw = assemble(source, f[name], sizes[name])
+        try:
+            raw = assemble(source, f[name], sizes[name])
+        except ValueError as error:
+            raise ValueError(f'{name}: {error}') from error
         plan.put(f[name], raw)
         code_sizes[name] = len(raw)
     zero = plan.alloc(bytes.fromhex('00207047 01207047'))
@@ -610,13 +701,10 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
         return plan.alloc(struct.pack('<' + 'I' * len(words), *words))
     entry_events = events(f['open'])
     owned_events = events(f['action'])
-    # Scrolling list pages (as the Photo LUT page): their own up / down at the list ends.
-    scroll_events = {}
-    if plut:
-        scroll_events[pl.PAGE_INDEX] = events(f['action'], up=f['plut_up'], down=f['plut_down'])
+    # Every list keeps the stock up / down. The Mods detail page only steps a CHOICE being adjusted.
+    key_events = {}
     if mods:
-        scroll_events[mods_ui.LIST_INDEX] = events(f['action'], up=f['mods_up'], down=f['mods_down'])
-        scroll_events[mods_ui.DETAIL_INDEX] = events(f['action'], up=f['modsd_up'], down=f['modsd_down'])
+        key_events[mods_ui.DETAIL_INDEX] = events(f['action'], up=f['modsd_up'], down=f['modsd_down'])
     dispatch_address = plan.alloc(im.read(setup_header[4], 38 * 4) + struct.pack('<I', entry_events))
     if not menu_tab:
         # With the menu tab the extension root is the eighth tab; no setup row.
@@ -624,6 +712,12 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
         plan.edit(SETUP_META_SOURCE + 20, struct.pack('<I', (setup_header[5] & 0xFFFF0000) | 39), 'Settings row count with the extension entry')
         seed_record(plan, SETUP_OBJECT, f['setup_init'], 'Seed the extension entry before settings rows')
     for menu in native:
+        if menu.get('custom'):
+            if open_gate:
+                by_key['og']['frame_rows'] = og.install_frame_rows(plan, f, by_key['og'], menu)
+            else:
+                by_key['bitrate']['frame_rows'] = cw.install_frame_rows(plan, f, by_key['bitrate'], menu)
+            continue
         source = im.rom(im.words(menu['object'] + 40, 1)[0])
         header = im.words(source, 7)
         count = header[5] & 65535
@@ -672,14 +766,10 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
     if title_record[1] != 1 or title_record[7] != 0xA18 << 16 or im.words(setup_header[2] + 32, 8)[1] != 0:
         raise ValueError('Unexpected stock settings layout')
 
-    if set(ROOT_IDS + FILE_IDS + SWITCH_IDS + (ENTRY_ID, POPUP_ID, VOLUME_ID)) & used:
+    if {ENTRY_ID, POPUP_ID} & used:
         raise ValueError('Custom control identifiers conflict with stock')
     page_report = {}
-    page_specs = [(PAGE_INDEX, 4, ROOT_LABEL_SLOT, ENABLED_VALUE_SLOT, TITLE_SLOT, ROOT_IDS)]
-    if sound:
-        page_specs[0] = (PAGE_INDEX, shutter_sound.ROWS, ROOT_LABEL_SLOT, ENABLED_VALUE_SLOT, TITLE_SLOT,
-                         shutter_sound.ROW_IDS)
-        page_specs += shutter_sound.PAGE_SPECS
+    page_specs = [None]                   # the root, once the control ids of its rows are claimed
     page_specs.append((POPUP_INDEX, 1, POPUP_OK_SLOT, EMPTY_SLOT, TITLE_SLOT, (POPUP_ID,)))
     free_ids = (i for i in range(0x2400,0x3000) if i not in used)
     def claim_ids(count):
@@ -692,8 +782,9 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
         ids = claim_ids(page['rows'] + 1)
         category_ids[page['key']] = ids[-1]
         module = page['module']
-        marks = mh.EMPTY_SLOT if page['key'] == 'modules' else module.MARK_SLOT
-        page_specs.append((page['index'], page['rows'], module.LABEL_SLOT, marks, module.TITLE_SLOT, ids[:-1]))
+        spec = page['spec']
+        marks = mh.EMPTY_SLOT if page['key'] == 'modules' else spec.MARK_SLOT
+        page_specs.append((page['index'], page['rows'], spec.LABEL_SLOT, marks, spec.TITLE_SLOT, ids[:-1]))
         if page['key'] == 'modules':
             plan.features['module_host']['controls'] = list(ids[:-1])
         elif page['key'] in ('mods', 'modsd', 'cdisp', 'cdispd'):
@@ -705,20 +796,18 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
     if cdisp:
         cdu.finish(plan, f, by_key['cdisp'], by_key['cdispd'], by_key['cdisp']['ids'], by_key['cdispd']['ids'])
     row_slots, choice_rows = {}, set()
-    if sound:                             # the sound page's rows (the root, or its group page below)
-        row_slots[SOUND_GROUP_INDEX if grouped else PAGE_INDEX] = list(shutter_sound.ROW_SLOTS)
     if plut:
         row_slots[pl.PAGE_INDEX] = list(pl.ROW_SLOTS)      # a choice list (photo_lut_ui)
         choice_rows.add(pl.PAGE_INDEX)
+        row_slots[np3u.PAGE_INDEX] = list(np3u.ROW_SLOTS)  # Cloud Color choice list (cloud_np3_ui)
+        choice_rows.add(np3u.PAGE_INDEX)
     for page in pages:                    # choice pages whose rows take scattered slots (focus limit, network priority)
-        module = page['module']
-        if hasattr(module, 'LABEL_SLOTS'):
-            row_slots[page['index']] = list(zip(module.LABEL_SLOTS, module.MARK_SLOTS))
-            if not getattr(module, 'WIDE_VALUES', False):
+        spec = page['spec']
+        if hasattr(spec, 'LABEL_SLOTS'):
+            row_slots[page['index']] = list(zip(spec.LABEL_SLOTS, spec.MARK_SLOTS))
+            if not getattr(spec, 'WIDE_VALUES', False):
                 choice_rows.add(page['index'])
     if grouped:
-        if sound:
-            category_ids['sound'] = claim_ids(1)[0]
         for cat in categories:
             category_ids[cat['key']] = claim_ids(1)[0]
         if status:
@@ -738,18 +827,14 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
                                status['ids']))
             row_slots[STATUS_INDEX] = ([(STATUS_LABEL_SLOTS[k], STATUS_VALUE_SLOTS[k]) for k in status['system']] +
                                        [(group['labels'][k], group['values'][k]) for k in status['members']])
-        if sound:
-            page_specs.append((SOUND_GROUP_INDEX,shutter_sound.ROWS,ROOT_LABEL_SLOT,ENABLED_VALUE_SLOT,
-                               SOUND_GROUP_TITLE_SLOT,shutter_sound.ROW_IDS))
-    # Pages longer than one screen scroll as the stock lists do (stock moves the window and
-    # draws the scrollbar): geometry for one screen, the header's high half rows per screen.
-    scrolling = {pl.PAGE_INDEX} if plut else set()
+    # Every page is the same stock list (menu/scroll.py): geometry for one screen, the header's
+    # high half the rows a screen; longer pages scroll, with the stock scrollbar.
+    writer_pages = {index for index, _ in row_writers}
     for index, count, label, value, title, identifiers in page_specs:
-        if count > MAX_ROWS and index not in scrolling:
-            raise ValueError(f'Owned menu page {index} has {count} rows; only {MAX_ROWS} fit one screen')
+        if index in row_slots:
+            scroll.check_rows(index, row_slots[index], index in writer_pages)
         visible = min(count, MAX_ROWS)
         is_root = index == PAGE_INDEX
-        is_sound_group = grouped and sound and index == SOUND_GROUP_INDEX
         is_module = modules and index == mh.PAGE_INDEX
         controls = bytearray()
         for i in range(count):
@@ -761,15 +846,13 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
                 value_slot = row_slots[index][i][1]
             elif is_module:
                 value_slot = mh.STATUS_SLOT if i == 2 else mh.EMPTY_SLOT
-            elif is_root or is_sound_group:
-                value_slot = value+i if i<2 else EMPTY_SLOT
             else:
                 value_slot = value+i
             struct.pack_into('<I', control, 20, value_slot)
             struct.pack_into('<I', control, 24, identifiers[i])
             controls.extend(control)
         control_address = plan.alloc(controls)
-        page_events = scroll_events.get(index, owned_events)
+        page_events = key_events.get(index, owned_events)
         dispatch = plan.alloc(struct.pack('<' + 'I' * count, *([page_events] * count)))
         layout = bytearray(top_layout if menu_tab and is_root else base_layout)
         struct.pack_into('<I', layout, 0, title)
@@ -801,8 +884,6 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
             elif index in row_slots:
                 # Category rows on the root have no value; feature rows show their current value.
                 has_value = row_slots[index][row][1] != EMPTY_SLOT
-            elif is_root or is_sound_group:
-                has_value = row < 2
             elif is_module:
                 has_value = row == 2
             else:
@@ -811,6 +892,8 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
                 label_right, value_left = 550,570
             else:
                 label_right, value_left = (350,366) if has_value else (696,696)
+                if status and index == STATUS_INDEX:
+                    label_right, value_left = STATUS_COLUMNS.get(row, (label_right, value_left))
             labels.extend((78, y + 4, label_right, y + 44))
             # Native row composition clips its label at the value box even
             # when that box contains an empty string. Give label-only rows
@@ -845,6 +928,12 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
         if name in f:
             plan.edit(site, jump(site, f[name], length),
                       ('Sound hook: ' if name in ('shot', 'config', 'data') else 'Menu hook: ') + name)
+    if row_writers:
+        ROWS_BUILD, ROWS_BUILD_ENTRY = scroll.ROWS_BUILD, scroll.ROWS_BUILD_ENTRY
+        if plan.image.read(ROWS_BUILD, len(ROWS_BUILD_ENTRY)) != ROWS_BUILD_ENTRY:
+            raise ValueError('Unexpected stock list row rebuild entry')
+        plan.edit(ROWS_BUILD, jump(ROWS_BUILD, f['rows_build_hook'], len(ROWS_BUILD_ENTRY)),
+                  'Menu: list rows follow the stock scroll (keys and touch)')
     report = {
         'functions': {k: hex(v | 1) for k, v in f.items()}, 'code_sizes': code_sizes,
         'pages': page_report, 'state_anchor': hex(STATE_ANCHOR + 16), 'anchor_table': hex(anchor_table),
@@ -852,15 +941,13 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
         'persistent_state_size': (group['allocation_size'] if grouped else NEW_SIZE) + 63,
         'root_parent': hex(setup_parent), 'shutter_sound': bool(sound), 'popup_offset': popup_offset,
         'page_offsets': {str(PAGE_INDEX): PAGE_OFFSET, str(POPUP_INDEX): popup_offset,
-                         **({str(FILES_INDEX): FILES_OFFSET, str(SWITCH_INDEX): SWITCH_OFFSET} if sound else {}),
                          **{str(page['index']): page['page_offset'] for page in pages},
-                         **({str(SOUND_GROUP_INDEX): group['page_offset']} if grouped and sound else {}),
                          **{str(cat['index']): cat['page_offset'] for cat in categories},
                          **({str(STATUS_INDEX): status['page_offset']} if status else {})},
         'menu_categories': ([dict(key=key,row=row,control_id=category_ids[key],
                                   page_index=(by_key[key]['index'] if key in by_key else
                                               CATEGORY_PAGES[key] if key in CATEGORY_PAGES else
-                                              STATUS_INDEX if key == 'status' else SOUND_GROUP_INDEX))
+                                              STATUS_INDEX))
                              for row,key in enumerate(group['order'])] if grouped else []),
         'category_rows': {cat['key']: [r[0] for r in row_slots[cat['index']]] for cat in categories},
         'category_pages': {cat['key']: dict(index=cat['index'], page_offset=cat['page_offset'], root_row=cat['root_row'],
@@ -869,7 +956,9 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
         # Rows to activate from the root to reach each page: one (page, row, control id) per step.
         'menu_paths': menu_paths(group, categories, category_ids, by_key) if grouped else {},
         'status_page': (dict(index=STATUS_INDEX, page_offset=status['page_offset'], root_row=status['root_row'],
-                             flag_offset=status['flag_offset'], rows=list(status['system'] + status['members']),
+                             flag_offset=status['flag_offset'], diag_offset=status['diag_offset'],
+                             diag_log_path=diag.DIAG_LOG_PRIMARY,
+                             rows=list(status['system'] + status['members']),
                              control_ids=list(status['ids']), title_slot=STATUS_TITLE_SLOT,
                              root_value_slot=STATUS_ROOT_VALUE_SLOT, label_slots=STATUS_LABEL_SLOTS,
                              value_slots=STATUS_VALUE_SLOTS, build_tag=build_tag, card=card,
@@ -887,7 +976,7 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
                                                       label_slot=by_key[key]['root_slot'], page_index=by_key[key]['index'],
                                                       direct=hex(f[f'direct_{key}'] | 1))
                                                  for i, key in enumerate(menu['keys'])])
-                        for menu in native},
+                        for menu in native if not menu.get('custom')},
         'control_identifiers': {str(index): list(identifiers) for index, _, _, _, _, identifiers in page_specs},
         'setup_entry_id': hex(ENTRY_ID), 'settings_count': 39,
         'setup_entry_controls': {'ascii': hex(controls_address), 'utf16': hex(unicode_controls)},
@@ -915,6 +1004,6 @@ def add(plan, sound=True, menu_tab=False, modules=False, mods=False, bitrate=Fal
         report['boot_ensure'] = hex(boot | 1)
     plan.features['menu_framework'] = report
     if sound:
-        report.update(shutter_sound.report(grouped))
+        report.update(shutter_sound.report())
         plan.features['shutter_sound'] = report
     return report

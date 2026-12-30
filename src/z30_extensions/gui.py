@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 """The build backend of one version of this code, driven by the builder window.
 
 The window (src/wl_builder) runs this module's Api in a worker process of the
@@ -19,7 +22,7 @@ from . import card, sound_wav
 from .build import FULL_FEATURES, PRESETS, resolve_presets
 from .cli import PRESET_LABELS
 from .container import CONTAINER_SHA256, CONTAINER_SIZE
-from .host import builtin_luts
+from .host import builtin_luts, builtin_np3
 
 SOURCE_NAME = 'Z_30_0120.bin'
 KIT_STEM = 'card'
@@ -29,16 +32,21 @@ MIN_BUILDER = 1          # wl_builder.PROTOCOL this version needs
 OPT_IN_PRESETS = tuple(name for name in PRESETS if name != 'full' and name not in FULL_FEATURES)
 
 PRESET_LABELS_EN = {
-    'full': 'All twenty-four features, including Custom DISP (per-page histogram, level with Type A, detailed / simple info), aspect profiles with native black bars, photo zebra (+ Fn key toggle), i-menu page 2, photo LUT, the film-style date stamp, film grain, the portrait layout, the NEF compression menu, gyro e-VR, 3D tracking, the AF frame colours, Enhanced AF-C, the focus limit, the ISO double press for Auto ISO and the focal length',
+    'full': 'All twenty-nine features, including pre-capture, Live Photo and Open gate (these three in card files only), starlight view, Custom DISP (per-page histogram, level with Type A, detailed / simple info), aspect profiles with native black bars, photo zebra (+ Fn key toggle), i-menu page 2, photo LUT, the film-style date stamp, film grain, the portrait layout, the NEF compression menu, gyro e-VR, 3D tracking, the AF frame colours, Enhanced AF-C, the focus limit, the ISO double press for Auto ISO and the focal length',
     'liveview-dual': 'Histogram and level together on a new full-info DISP page; replaced by custom-disp, not in full, cannot be combined with custom-disp',
     'custom-disp': 'Custom DISP: Focus & display -> Custom DISP sets the level (OFF / Stock / Type A), the histogram and detailed / simple info for each of DISP 0-3; DISP 4 stays Monitor off; OFF is exactly stock; saved in Z30/WL.CFG; included in full, replaces liveview-dual and level-type-a',
     'shutter-sound': 'Custom electronic shutter sound',
+    'starlight': 'Starlight view: photo live view exposed for 1/15, 1/8 or 1/4 s so dark scenes are easier to see; stock again on a half press, while shooting and while recording, photos unchanged; Fn toggle; off at every power-on; included in full',
+    'pre-capture': 'Pre-capture: a half press in focus keeps buffering, and the full press saves the 3 or 5 electronic-shutter photos before it plus one mechanical shot; Photo -> Pre-capture, off by default; not together with Live Photo; 1/60 s or faster; card files only, included in full',
+    'live-photo': 'Live Photo: buffers from about 0.3 s into a half press and saves an extra JPEG with about 3 s of video from before the shot; Photo -> Live Photo, off by default; not together with pre-capture; card files only, included in full',
+    'open-gate': 'Open gate: three 3:2 full-sensor 4K rows (24p / 25p / 30p) at the end of the movie Frame size/frame rate list; card files only, included in full',
+    'red-night': 'Astro Red Night Mode (Focus & display -> Red night mode): hardware LCD output matrix switches the entire display (live view, menus, playback) to pure red (OFF / Red light / Dim red / Ultra-dim) with zero CPU cost and no effect on photos, videos, or HDMI; included in full',
     'm900': '900-second exposure in M mode',
     'mtp-fast': 'Faster MTP property list queries',
     'video-rot': 'Automatic video orientation, locked when recording starts',
     'bitrate-slowmo-uncap': 'In-camera bitrate profiles; longer slow-motion recording',
     'aspect-profiles': 'Custom photo aspect ratios; the camera crops live view natively and draws its own black bars (as for stock 1:1 / 16:9), keeps stock grid',
-    'photo-zebra': 'Zebra pattern in photo live view, with its own switch and a Highlight display entry in custom setting f2 (Fn1 / Fn2) to toggle it directly',
+    'photo-zebra': 'Zebra pattern in photo live view, with its own switch, pattern and threshold, and a Highlight display entry in custom setting f2 (Fn1 / Fn2) to toggle it directly',
     'wifi-5ghz': 'Wi-Fi 5 GHz region unlock; all valid profiles request US/-1, included in full',
     'portrait-ui': 'Portrait layout for photo live-view info when held upright, redrawn after each turn, off by default; included in full',
     'nef-uncompressed': 'Experimental: NEF fixed to uncompressed (confirmed on the camera as Packed 14-bit); not in full, replaces the nef-menu inside full',
@@ -47,17 +55,20 @@ PRESET_LABELS_EN = {
     'film-grain': 'Film grain on JPEGs (FUJI400 / HP5, strength 1-6, ported from Wonder Lantern Z5), off by default in the camera menu; included in full',
     'soft-focus': 'In-camera Soft Focus (White Mist / Black Mist, Low / Mid / Strong, ported from Wonder Lantern Z5), applied on JPEG luma before 3D LUT and grain, off by default in Photo -> Soft focus; included in full',
     'skin-soften': 'In-camera Portrait Skin Softening (OFF / Low / Mid / Strong, F5 edge-preserving face smoothing ported from Wonder Lantern Z5), uses detected human face boxes, off by default in Photo -> Skin softening; included in full',
-    'auto-arm': 'Experimental tracking box: in photo Auto-area AF the tracking reticle is up whenever the screen is idle, so a half-press starts the stock tracker without OK; default OFF; in AF-C does nothing while Enhanced AF-C is ON; card file or flashed EG',
+    'auto-arm': 'Experimental tracking box: in photo Auto-area AF the tracking reticle is up whenever the screen is idle, so a half-press starts the stock tracker without OK; default OFF; in AF-C does nothing while Enhanced AF-C or 3D tracking is ON; card file or flashed EG',
     'net-priority': 'Network priority menu: Default (stock) / High (26-30) / Aggressive (25-29) for the Wi-Fi / remote (PTP-IP) tasks, set at run time, still below live view, AF, detection, recording; flashed EG only',
     'battery-percent': 'Experimental: battery icon with the charge in percent in photo live view (red at 20% and below); always on; not in full',
-    'photo-lut': 'Direct-capture 64 MiB pre-expanded 3D LUT (.YF4, ported from Z6-Testflight) applied before JPEG encoding with MIPU live-view preview, 16 card slots (Z30/LUT/LUT01..16.YF4, custom names, Fn+dial switch); included in full',
+    'photo-lut': 'Direct-capture 3D LUT (DLTP v5 .YF4, 64 MiB in memory) applied before JPEG encoding with MIPU live-view preview, 16 card slots (Z30/LUT/LUT01..16.YF4, custom names, Fn+dial switch); included in full',
     'imenu-page2': 'A second page of 12 cells for the photo i menu (24 in all); up on the top row or down on the bottom row flips the page, in the i menu and in custom setting f1, saved in Z30/WL.CFG; without the card the i menu is stock; included in full',
     'nef-menu': 'Experimental: choose NEF compression (lossless/compressed/uncompressed) in the extension menu, saved to WL-NEF.CFG; included in full, all three choices confirmed on the camera',
     'date-stamp': 'Film-style date stamp on JPEGs, five formats, four colors and an optional glow, turned for portrait, off by default; included in full',
     'gyro-evr': 'Gyro e-VR & Gyroflow data: in-body gyro stabilization in movie mode (yaw/pitch/roll, cooperates with lens VR) plus an independent Gyroflow metadata track switch (200 Hz gyro/accel/focal/exposure appended after recording, off by default); Extensions menu Standard/Enhanced/Native crop/OFF + Gyroflow data; included in full',
-    '3d-tracking': '3D tracking: tracking started with OK or a half-press hands over to a detected person or animal (the fine subject box) as touch tracking does, also during a half-press; photo shooting menu Disable/Enable, OFF by default; included in full',
+    '3d-tracking': '3D tracking: with photo AF-C and auto-area AF the start box comes up by itself, a half-press tracks what is in it and the box returns on release; with Auto-area AF (people) or (animals) it hands over to the eye / face and goes on tracking the object when detection loses it; a lost object is tracked again from its last place, and the box stays put while something covers it; photo shooting menu Disable/Enable, OFF by default; included in full',
     'af-tracker': 'AF-C tracking: in photo auto-area AF-C a half-press locks the region the camera first focused on in the live-view image and moves the focus point and green zones with it; scenes it cannot track are left to stock AF; when it is lost the camera picks again and the old region is followed again when it comes back; menu OFF / ON (zone group always 3x3, ON by default); included in full',
     'af-priority': 'Experimental: continuous-AF tasks CONTAF / AF_AREA from priority 24 / 18 to 15 (above the subject detection workers, below the live-view pipeline) so the AF-C cycle waits less; flashed EG only, not in full',
+    'subject-shield': 'Experimental: with a person or animal detected in auto-area AF, a half-press stays on the phase points that are still on the subject when a branch, a hand or the background covers part of its box; Extensions menu -> Subject shield OFF / ON, OFF by default; not yet tested on the camera, not in full',
+    'track-recover': 'Experimental: with 3D, touch or enhanced AF-C tracking, the box stays where the subject was last seen while something covers it, and does not jump to something else; Extensions menu -> Track recovery OFF / ON, OFF by default; not together with network priority; not yet tested on the camera, not in full',
+    'af-jump-confirm': 'In AF-C, a measurement that suddenly jumps far away moves the lens only when the next one agrees, so one wrong measurement does not pull the focus off; when the lens is waiting, three measurements that agree end the wait; Extensions menu -> AF jump confirm OFF / ON / Compare (every other time), OFF by default; tested on a camera indoors in auto-area AF',
     'focus-lock': 'Focus limit and distance scale: turning the focus ring shows an EXPEED 7-style distance scale with x.x m on the photo live view; the Focus limit menu sets the current distance as this lens\'s near / far limit and AF stays inside; kept per lens (serial number) in WL-FOCUS.CFG; lenses that report no distance (third-party) are not supported; included in full',
     'level-type-a': 'Type A virtual horizon: Focus & display -> Level type -> Type A replaces the stock level of the photo LCD live view with the EXPEED 7 (Z8) style (a roll line across the screen, moving pitch marks, green when level); Stock by default; needs focus-lock; not in card builds; not in full (custom-disp offers Type A per page), cannot be combined with custom-disp',
     'iso-double-click': 'Double press of the ISO button on the shooting screen toggles Auto ISO: ISO sensitivity auto control in photo mode, auto ISO in M in movie mode; holding ISO and turning a dial works as before; Photo -> ISO x2: Auto Enable / Disable (Enable by default); not in card builds; included in full',
@@ -67,24 +78,24 @@ PRESET_LABELS_EN = {
 # Short titles for the feature cards; PRESET_LABELS / PRESET_LABELS_EN hold the details.
 PRESET_TITLES = {
     'zh': {
-        'full': '全部功能', 'liveview-dual': '直方图＋水平仪同屏', 'custom-disp': '自定义 DISP', 'shutter-sound': '自定义快门声音',
+        'full': '全部功能', 'liveview-dual': '直方图＋水平仪同屏', 'custom-disp': '自定义 DISP', 'red-night': '星空红光模式', 'shutter-sound': '自定义快门声音',
         'm900': 'M 档 900 秒曝光', 'mtp-fast': 'MTP 加速', 'video-rot': '视频自动方向',
         'bitrate-slowmo-uncap': '高码率与慢动作扩展', 'aspect-profiles': '多画幅',
         'photo-zebra': '照片斑马纹', 'wifi-5ghz': 'Wi-Fi 5 GHz', 'date-stamp': '日期水印',
         'portrait-ui': '竖拍显示', 'gyro-evr': '陀螺仪电子防抖', '3d-tracking': '3D 跟踪',
-        'af-frame-colour': '对焦框颜色', 'af-tracker': 'AF-C 跟踪', 'focus-lock': '对焦范围锁', 'level-type-a': 'Type A 水平仪', 'iso-double-click': '双击 ISO 自动 ISO', 'af-priority': 'AF 优先级（实验）', 'focal-length': '焦距显示', 'nef-menu': 'NEF 压缩菜单',
+        'af-frame-colour': '对焦框颜色', 'af-tracker': 'AF-C 跟踪', 'subject-shield': '主体防遮挡（实验）', 'track-recover': '跟踪找回（实验）', 'af-jump-confirm': '对焦跳动确认', 'focus-lock': '对焦范围锁', 'level-type-a': 'Type A 水平仪', 'iso-double-click': '双击 ISO 自动 ISO', 'af-priority': 'AF 优先级（实验）', 'focal-length': '焦距显示', 'nef-menu': 'NEF 压缩菜单',
         'nef-uncompressed': 'NEF 固定未压缩', 'nef-compressed': 'NEF 固定压缩',
-        'battery-percent': '电量百分比', 'net-priority': '网络优先级', 'auto-arm': '跟踪框', 'film-grain': '胶片颗粒', 'soft-focus': '柔焦', 'skin-soften': '美颜磨皮', 'photo-lut': '照片 LUT', 'imenu-page2': 'i 菜单第 2 页',
+        'starlight': '星光视图', 'pre-capture': '预拍摄', 'live-photo': '实况照片', 'open-gate': 'Open Gate 3:2 录像', 'battery-percent': '电量百分比', 'net-priority': '网络优先级', 'auto-arm': '跟踪框', 'film-grain': '胶片颗粒', 'soft-focus': '柔焦', 'skin-soften': '美颜磨皮', 'photo-lut': '照片 LUT', 'imenu-page2': 'i 菜单第 2 页',
     },
     'en': {
-        'full': 'Everything', 'liveview-dual': 'Histogram + level', 'custom-disp': 'Custom DISP', 'shutter-sound': 'Custom shutter sound',
+        'full': 'Everything', 'liveview-dual': 'Histogram + level', 'custom-disp': 'Custom DISP', 'red-night': 'Red night mode', 'shutter-sound': 'Custom shutter sound',
         'm900': '900 s in M mode', 'mtp-fast': 'Faster MTP', 'video-rot': 'Video orientation',
         'bitrate-slowmo-uncap': 'Bitrate & slow motion', 'aspect-profiles': 'Aspect profiles',
         'photo-zebra': 'Photo zebra', 'wifi-5ghz': 'Wi-Fi 5 GHz', 'date-stamp': 'Date stamp',
         'portrait-ui': 'Portrait layout', 'gyro-evr': 'Gyro e-VR', '3d-tracking': '3D tracking',
-        'af-frame-colour': 'AF frame colours', 'af-tracker': 'Enhanced AF-C', 'focus-lock': 'Focus limit', 'level-type-a': 'Type A level', 'iso-double-click': 'ISO double press', 'af-priority': 'AF priority (experimental)', 'focal-length': 'Focal length', 'nef-menu': 'NEF compression menu',
+        'af-frame-colour': 'AF frame colours', 'af-tracker': 'Enhanced AF-C', 'subject-shield': 'Subject shield (experimental)', 'track-recover': 'Track recovery (experimental)', 'af-jump-confirm': 'AF jump confirm', 'focus-lock': 'Focus limit', 'level-type-a': 'Type A level', 'iso-double-click': 'ISO double press', 'af-priority': 'AF priority (experimental)', 'focal-length': 'Focal length', 'nef-menu': 'NEF compression menu',
         'nef-uncompressed': 'NEF fixed uncompressed', 'nef-compressed': 'NEF fixed compressed',
-        'battery-percent': 'Battery percent', 'net-priority': 'Network priority', 'auto-arm': 'Tracking box', 'film-grain': 'Film grain', 'soft-focus': 'Soft focus', 'skin-soften': 'Skin softening', 'photo-lut': 'Photo LUT', 'imenu-page2': 'i menu page 2',
+        'starlight': 'Starlight view', 'pre-capture': 'Pre-capture', 'live-photo': 'Live Photo', 'open-gate': 'Open gate 3:2 video', 'battery-percent': 'Battery percent', 'net-priority': 'Network priority', 'auto-arm': 'Tracking box', 'film-grain': 'Film grain', 'soft-focus': 'Soft focus', 'skin-soften': 'Skin softening', 'photo-lut': 'Photo LUT', 'imenu-page2': 'i menu page 2',
     },
 }
 
@@ -264,6 +275,12 @@ def output_problem(mode, output):
     return None
 
 
+def _output_folder(value):
+    # Camera volume labels can end in a space, including on exFAT.
+    value = value or ''
+    return value if sys.platform == 'darwin' and value.startswith('/Volumes/') else value.strip()
+
+
 def _drive_flags(p):
     has_dcim = (p / 'DCIM').is_dir()
     has_z30 = (p / 'Z30').is_dir()
@@ -272,9 +289,12 @@ def _drive_flags(p):
         or (p / card.LOADER_INFO_PATH).is_file()
         or (p / card.REPORT_NAME).is_file()
     )
-    has_patch = (p / card.PATCH_PATH).is_file()
+    has_pat = (p / card.PAT_PATH).is_file()
+    has_patch = (p / card.PATCH_PATH).is_file() or has_pat
+    fs = card.volume_filesystem(p)
     return dict(has_dcim=has_dcim, has_z30=has_z30,
-                has_loader_info=has_loader_info, has_patch=has_patch)
+                has_loader_info=has_loader_info, has_patch=has_patch,
+                has_pat=has_pat, filesystem=fs, is_fat32=fs in card.FAT_FILESYSTEMS)
 
 
 def list_drives():
@@ -292,9 +312,9 @@ def list_drives():
             if k32.GetDriveTypeW(root_str) != 2:  # DRIVE_REMOVABLE
                 continue
             vol = ctypes.create_unicode_buffer(261)
-            label = ''
-            if k32.GetVolumeInformationW(root_str, vol, len(vol), None, None, None, None, 0):
-                label = vol.value.strip()
+            if not k32.GetVolumeInformationW(root_str, vol, len(vol), None, None, None, None, 0):
+                continue                            # a card reader's letter without a (readable) card
+            label = vol.value.strip()
             p = Path(root_str)
             try:
                 flags = _drive_flags(p)
@@ -307,10 +327,13 @@ def list_drives():
         vols = Path('/Volumes')
         if vols.is_dir():
             for p in sorted(vols.iterdir()):
-                if not p.is_dir() or p.is_symlink():
+                if not p.is_mount() or p.is_symlink():
                     continue
                 try:
                     flags = _drive_flags(p)
+                except PermissionError:
+                    # The user needs to see the card in order to grant access.
+                    flags = dict(has_loader_info=False, has_z30=False, has_dcim=False, has_patch=False)
                 except OSError:
                     continue
                 drives.append(dict(path=str(p), name=p.name, label=p.name, **flags))
@@ -322,7 +345,7 @@ def list_drives():
             if not base.is_dir():
                 continue
             for p in sorted(base.iterdir()):
-                if not p.is_dir() or str(p) in seen:
+                if not p.is_mount() or str(p) in seen:      # a plain folder is not a card
                     continue
                 seen.add(str(p))
                 try:
@@ -451,6 +474,9 @@ def run_build(mode, source, presets, output, overwrite=False, mods=()):
                 resident_from=kit['resident_from'],
                 sha256=kit['resident_sha256'], resident_id=f'{kit["resident"].identity:#010x}',
                 patch=str(output / card.PATCH_PATH), patch_bytes=kit['patch_bytes'],
+                pat=str(output / card.PAT_PATH) if kit.get('fat32_compat') else '',
+                fat32_compat=bool(kit.get('fat32_compat')),
+                filesystem=kit.get('filesystem', ''),
                 mods=[m['file'] for m in kit.get('mods', [])], restore=kit.get('restore', []))
 
 
@@ -476,9 +502,12 @@ class Api:
             outputs={'loader': str(next_free_kit(self._base / 'output')),
                      'patch': str(self.patch_folder()),
                      'sound': str(self._base / 'output' / 'sound'),
-                     'lut': str(self._base / 'output' / 'lut')},
+                     'lut': str(self._base / 'output' / 'lut'),
+                     'np3': str(self._base / 'output' / 'np3')},
             drives=list_drives(),
             builtin_luts=builtin_luts.list_presets(),
+            builtin_np3=builtin_np3.list_presets(),
+            lut_precise=True,
             version=current_app_version(),
             mods=available_mods(self._base))
 
@@ -517,13 +546,14 @@ class Api:
 
     def folder_state(self, folder):
         """What a card file built into FOLDER is made for: 'both' (its loader EG), 'none', 'partial'."""
-        return has_resident(folder.strip()) if folder.strip() else 'none'
+        folder = _output_folder(folder)
+        return has_resident(folder) if folder else 'none'
 
     def list_drives(self):
         return list_drives()
 
     def inspect_card(self, folder, source='', include_luts=True):
-        folder = (folder or '').strip()
+        folder = _output_folder(folder)
         if not folder or not Path(folder).is_dir():
             return dict(ok=False, status='missing', lut_slots=[])
         expected = None
@@ -544,7 +574,8 @@ class Api:
     def build(self, mode, source, states, output, overwrite=False, check_loader=False, mods=None):
         """MODE 'loader' writes the loader EG to OUTPUT; 'patch' writes OUTPUT/Z30/WL.PATCH for it
         (and MODS, ids from initial()['mods'], to OUTPUT/Z30/MODS)."""
-        if mode not in MODES or not output.strip():
+        output = _output_folder(output)
+        if mode not in MODES or not output:
             return dict(ok=False, key='need_folder')
         mods = list(mods or [])
         if mods:
@@ -556,7 +587,7 @@ class Api:
         presets = selected_presets(gui_states(states))
         if not presets and mode == 'patch':
             return dict(ok=False, key='need_preset')
-        output = Path(output.strip())
+        output = Path(output)
         if not overwrite:
             problem = output_problem(mode, output)
             if problem:
@@ -588,20 +619,134 @@ class Api:
         path = (path or '').strip()
         if not path:
             return dict(ok=False, error='empty')
+        p = Path(path)
+        if p.suffix.lower() == '.np3':          # recipes belong to the Cloud Color tab
+            return dict(ok=False, key='lut_np3', error='.NP3 recipes are imported as Cloud Color')
         try:
             size, _ = photo_lut.read_cube(path)
         except (OSError, ValueError) as error:
             return dict(ok=False, error=str(error))
-        p = Path(path)
-        return dict(ok=True, path=str(p), name=p.name, stem=p.stem[:32], size=size)
+        return dict(ok=True, kind='cube', path=str(p), name=p.name, stem=p.stem[:32], size=size)
 
-    def convert_lut(self, cube_path, folder, slot, title='', overwrite=True):
-        """Convert CUBE_PATH (.cube) into <FOLDER>/Z30/LUT/LUT<slot>.YF4."""
+    def inspect_np3_file(self, path):
+        """Validate an .NP3 file and return its UI summary."""
+        from .host import np3
+        path = (path or '').strip()
+        if not path:
+            return dict(ok=False, error='empty')
+        p = Path(path)
+        if not p.is_file():
+            return dict(ok=False, error=f'File not found: {p}')
+        try:
+            info = np3.inspect_np3(p)
+        except (OSError, ValueError) as error:
+            return dict(ok=False, error=str(error))
+        if info['unsupported']:
+            return dict(ok=False, key='np3_unsupported', error=info['unsupported'], detail=info['unsupported'])
+        return dict(
+            ok=True, path=str(p), name=p.name, stem=(info['name'] or p.stem)[:31],
+            version=info['version'], base_name=info['base_name'],
+            monochrome=info['monochrome'], has_curve=info['has_curve'],
+        )
+
+    def inspect_np3_slots(self, folder):
+        """Return status of the 16 Z30/NP3 slots inside FOLDER."""
+        folder = _output_folder(folder)
+        if not folder or not Path(folder).is_dir():
+            return dict(ok=False, np3_slots=[])
+        return dict(ok=True, folder=str(Path(folder)), np3_slots=card.inspect_np3_slots(Path(folder)))
+
+    def convert_cloud_np3(self, np3_path, folder, slot, title='', engine='', hald_nef_path='', overwrite=True,
+                          nx_dir=''):
+        """Convert NP3_PATH (or a built-in recipe, 'builtin:<id>') into <FOLDER>/Z30/NP3/B<slot>.YF4.
+
+        ENGINE, HALD_NEF_PATH and NX_DIR are ignored: older builder pages still pass them."""
+        from .host.cloud_np3 import service
+        np3_path = (np3_path or '').strip()
+        folder = _output_folder(folder)
+        if not np3_path:
+            return dict(ok=False, key='np3_need_file')
+        if not folder:
+            return dict(ok=False, key='need_folder')
+        try:
+            idx = int(slot)
+            if not 1 <= idx <= 16:
+                raise ValueError(f'Invalid NP3 slot: {slot}')
+        except (TypeError, ValueError) as error:
+            return dict(ok=False, key='np3_failed', detail=str(error))
+        target = Path(folder) / card.NP3_DIR / card.np3_slot_filename(idx)
+        if target.exists() and not overwrite:
+            return dict(ok=False, key='np3_exists', detail=str(target))
+        if not self._busy.acquire(blocking=False):
+            return dict(ok=False, key='busy')
+        try:
+            res = service.convert_np3_to_yf4(builtin_np3.resolve(np3_path), target, title=(title or '').strip())
+        except Exception as error:
+            return dict(ok=False, key='np3_failed', detail=str(error))
+        finally:
+            self._busy.release()
+        return dict(
+            ok=True,
+            folder=str(Path(folder)),
+            file=str(target),
+            rel=(card.NP3_DIR / card.np3_slot_filename(idx)).as_posix(),
+            slot=idx,
+            title=res['title'],
+            bytes=res['bytes'],
+            elapsed_s=res['elapsed_s'],
+            np3_slots=card.inspect_np3_slots(Path(folder)),
+        )
+
+    def delete_cloud_np3_slot(self, folder, slot):
+        """Delete the currently displayed file for SLOT under <FOLDER>/Z30/NP3 and refresh."""
+        folder = _output_folder(folder)
+        if not folder or not Path(folder).is_dir():
+            return dict(ok=False, key='need_folder', np3_slots=[])
+        try:
+            idx = int(slot)
+            if not 1 <= idx <= 16:
+                raise ValueError(f'Invalid NP3 slot: {slot}')
+        except (TypeError, ValueError) as error:
+            return dict(ok=False, key='np3_failed', detail=str(error))
+        root = Path(folder) / card.NP3_DIR
+        names = [card.np3_slot_filename(idx)]
+        if idx <= 9:
+            names += [f'B{idx}.YF4', f'C{idx}.YF4']
+        try:
+            for name in names:
+                p = root / name
+                if p.is_file():
+                    p.unlink()
+                    break
+        except OSError as error:
+            return dict(ok=False, key='np3_failed', detail=str(error))
+        return dict(ok=True, np3_slots=card.inspect_np3_slots(Path(folder)))
+
+    def preview_lut(self, kind, ref):
+        """The colours of a LUT for the page's preview: KIND 'builtin' (REF a preset id) or
+        'file' (REF a .cube / .NP3 path or 'builtin:<id>' of a built-in recipe). GRID_B64 is SIZE^3 RGB bytes, red fastest."""
+        from .host import lut_preview
+        ref = (ref or '').strip()
+        try:
+            if kind == 'builtin':
+                size, grid = lut_preview.cube_grid(builtin_luts.read_preset_cube_text(ref))
+            elif kind == 'file' and ref:
+                size, grid = lut_preview.file_grid(builtin_np3.resolve(ref))
+            else:
+                raise ValueError(f'Nothing to preview: {kind!r}')
+        except (ImportError, ValueError, OSError) as error:
+            return dict(ok=False, error=str(error))
+        return dict(ok=True, size=size, grid_b64=base64.b64encode(grid).decode('ascii'))
+
+    def convert_lut(self, cube_path, folder, slot, title='', overwrite=True, precise=False):
+        """Convert CUBE_PATH into <FOLDER>/Z30/LUT/LUT<slot>.YF4 (the camera's DLTP table). No .NP3: see convert_cloud_np3."""
         from .host import photo_lut
         cube_path = (cube_path or '').strip()
-        folder = (folder or '').strip()
+        folder = _output_folder(folder)
         if not cube_path:
             return dict(ok=False, key='lut_need_cube')
+        if Path(cube_path).suffix.lower() == '.np3':
+            return dict(ok=False, key='lut_np3')
         if not folder:
             return dict(ok=False, key='need_folder')
         try:
@@ -616,7 +761,9 @@ class Api:
         if not self._busy.acquire(blocking=False):
             return dict(ok=False, key='busy')
         try:
-            res = photo_lut.build_yf4_file(cube_path, target, title=(title or '').strip() or None)
+            res = photo_lut.build_yf4_file(
+                cube_path, target, title=(title or '').strip() or None, precise=precise,
+            )
         except (ImportError, ValueError, OSError) as error:
             return dict(ok=False, key='lut_failed', detail=str(error))
         finally:
@@ -629,15 +776,16 @@ class Api:
             slot=idx,
             source_size=res['source_size'],
             bytes=res['bytes'],
+            isp_only=bool(res.get('isp_only')),
             sha256=res['payload_sha256'],
             is_bw=bool(res['mipu']['flags'] & photo_lut.MIPU_FLAG_BW),
             lut_slots=card.inspect_lut_slots(Path(folder)),
         )
 
-    def convert_builtin_lut(self, preset_id, folder, slot, title='', overwrite=True):
-        """Convert a bundled LUT preset into <FOLDER>/Z30/LUT/LUT<slot>.YF4."""
+    def convert_builtin_lut(self, preset_id, folder, slot, title='', overwrite=True, precise=False):
+        """Convert a bundled LUT preset into <FOLDER>/Z30/LUT/LUT<slot>.YF4 (the camera's DLTP table)."""
         from .host import photo_lut
-        folder = (folder or '').strip()
+        folder = _output_folder(folder)
         if not folder:
             return dict(ok=False, key='need_folder')
         try:
@@ -655,8 +803,8 @@ class Api:
         try:
             cube_text = builtin_luts.read_preset_cube_text(preset['id'])
             final_title = (title or '').strip() or preset['title']
-            res = photo_lut.build_yf4_from_cube_text(
-                cube_text, target, title=final_title, source=f'builtin:{preset["id"]}',
+            res = photo_lut.build_dltp_from_cube_text(
+                cube_text, target, title=final_title, source=f'builtin:{preset["id"]}', precise=precise,
             )
         except (ImportError, ValueError, OSError) as error:
             return dict(ok=False, key='lut_failed', detail=str(error))
@@ -688,7 +836,7 @@ class Api:
 
     def save_sound(self, folder, slot, pcm_b64, overwrite=False):
         """Encode and save 8 kHz mono 16-bit PCM bytes to the chosen camera WAV slot."""
-        folder = (folder or '').strip()
+        folder = _output_folder(folder)
         if not folder:
             return dict(ok=False, key='need_folder')
         try:

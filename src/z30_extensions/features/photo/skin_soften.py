@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LicenseRef-Wonder-Lantern-Community
 # Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 # See licenses/Wonder-Lantern.txt and THIRD_PARTY_NOTICES.md.
 """In-camera Portrait Skin Softening (F5) before the stock JPEG encoder.
 
@@ -11,15 +12,16 @@ Port of Wonder Lantern Z5 skin_softening (B84 / F5):
     ellipse + pixel gradient gate on the luma plane of each face region.
   - Runs FIRST on Z30's pre-JPEG encode gateway (0x10096EE6), before Soft
     Focus, Photo LUT, Film Grain, and Date Stamp.
-  - Allocates 16 KiB scratch on demand from the image pool and frees it before
-    returning.
+  - Allocates two 20 KiB core scratches plus a copy of the face region (at most
+    about 0.6 MB) on demand from the image pool and frees them before returning; with
+    less memory it falls back to one scratch and one core.
 """
 from ...assembly import assemble, constant as c, invoke as n, jump
 from ...host import skin_soften as host
-from . import date_stamp
+from . import date_stamp, encode_timing, parallel, pipeline
 from .skin_soften_payload import CODE, SHA256, SIZE
 
-HOOK_BYTES = 128
+HOOK_BYTES = 192
 GATE_BYTES = 256
 LATCH_BYTES = 256
 DETECT_CAVE_BYTES = 64
@@ -41,15 +43,19 @@ ST_LATCH_CNT = 14 * 4
 ST_LATCH_BOX = 15 * 4
 
 
-def _hook(get, state_offset, code):
-    """skin_hook(r0=args, r1=ctx, r2=lr): fast-path return when level == OFF."""
-    return (f'push {{r4-r7,lr}};sub sp,#16;mov r4,r0;mov r5,r1;mov r6,r2;'
+def _hook(get, state_offset, code, par_for=0, busy=0):
+    """skin_hook(r0=args, r1=ctx, r2=lr): fast-path return when level == OFF. busy
+    (parallel.par_busy, 0 without it) shows the shared effects dialog over a full-size image.
+    par_for (0 without it) lets the payload run each face on both cores."""
+    return (f'push {{r4-r7,lr}};sub sp,#20;mov r4,r0;mov r5,r1;mov r6,r2;'
             f'{n(get)}cmp r0,#0;beq out;'
             + c('r1', state_offset) + 'add r7,r0,r1;ldr r0,[r7];cmp r0,#0;beq out;'
             'str r4,[sp];str r5,[sp,#4];str r6,[sp,#8];str r7,[sp,#12];'
-            'mov r0,sp;'
+            + c('r0', par_for | 1 if par_for else 0) + 'str r0,[sp,#16];'
+            + parallel.busy_open(busy) + 'mov r0,sp;'
             + c('r12', code | 1) + 'blx r12;'
-            'out:add sp,#16;pop {r4-r7,pc};')
+            + parallel.busy_close(busy) +
+            'out:add sp,#20;pop {r4-r7,pc};')
 
 
 def _latch(get, state_offset):
@@ -120,8 +126,9 @@ def add(plan, downstream=False, shared_detect=False):
             raise ValueError(f'Unexpected stock encode call at {site:#x}')
     code = plan.alloc(CODE)
     hook = plan.alloc(bytes(HOOK_BYTES))
-    plan.put(hook, assemble(_hook(get, control['state_offset'], code), hook, HOOK_BYTES))
-    plan.jpeg_encode_hooks = list(getattr(plan, 'jpeg_encode_hooks', ())) + [hook]
+    plan.put(hook, assemble(_hook(get, control['state_offset'], code, parallel.ensure(plan),
+                                  parallel.busy(plan)), hook, HOOK_BYTES))
+    plan.jpeg_encode_hooks = list(getattr(plan, 'jpeg_encode_hooks', ())) + [encode_timing.wrap(plan, hook, 'skin soften')]
 
     latch = plan.alloc(bytes(LATCH_BYTES))
     plan.put(latch, assemble(_latch(get, control['state_offset']), latch, LATCH_BYTES))
@@ -161,7 +168,7 @@ def add(plan, downstream=False, shared_detect=False):
         report['gate'] = 'shared with downstream pre-JPEG features (skin-soften first)'
     else:
         entry = plan.alloc(bytes(GATE_BYTES))
-        plan.put(entry, assemble(_gate(plan.jpeg_encode_hooks), entry, GATE_BYTES))
+        plan.put(entry, assemble(_gate(pipeline.gate_hooks(plan, plan.jpeg_encode_hooks)), entry, GATE_BYTES))
         address, expected, _ = date_stamp.GATE
         plan.edit(address, jump(address, entry, len(expected)),
                   'Skin softening gate at the stock JPEG encode gateway', expected)

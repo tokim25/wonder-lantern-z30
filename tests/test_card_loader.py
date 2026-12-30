@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 """Run the resident card loader (Thumb) in Unicorn against fake native services."""
 import struct
 import unittest
@@ -301,6 +304,12 @@ class CardLoaderTests(unittest.TestCase):
             cache_off = int(plut_info['slot_cache'], 16) - card.CHECK_BASES[-1]
             self.assertEqual(struct.unpack_from('<I', actual, cache_off)[0], 1)
             actual[cache_off:cache_off + CACHE_BYTES] = expected[cache_off:cache_off + CACHE_BYTES]
+        np3_info = self.patch_report['features'].get('cloud_np3', {})
+        if 'cache_addr' in np3_info:
+            from z30_extensions.features.photo.photo_lut import CACHE_BYTES
+            np3_off = int(np3_info['cache_addr'], 16) - card.CHECK_BASES[-1]
+            self.assertEqual(struct.unpack_from('<I', actual, np3_off)[0], 1)
+            actual[np3_off:np3_off + CACHE_BYTES] = expected[np3_off:np3_off + CACHE_BYTES]
         self.assertEqual(actual, expected)
         for edit in self.patch.edits:
             target = card.target_address(edit.address, len(edit.expected))
@@ -328,12 +337,14 @@ class CardLoaderTests(unittest.TestCase):
     def test_ready_banner_is_armed(self):
         from z30_extensions.features.card import ready_banner
         patch, report = card.build_card(self.stock, 'full', self.resident)
-        # menu framework boot ensure (first) + level-type-a + photo-lut + focus-lock + ready-banner
-        self.assertEqual(report['card']['init_functions'], 5)
+        # Menu ensure, red-night OFF, level, photo LUT, cloud NP3, focus lock, ready banner.
+        self.assertEqual(report['card']['init_functions'], 7)
         # The menu state block is made before every other load-time function (photo LUT slot
         # scan, mods): a MENU press during them must never run ensure()'s card reads on the UI task.
         framework = report['features']['menu_framework']
         framework_base = (int(framework['boot_ensure'], 16) & ~1) - patch.init[0]
+        night = int(report['features']['red_night']['boot_restore'], 16) & ~1
+        self.assertEqual(night - framework_base, patch.init[1])
         self.assertEqual((int(report['features']['ready_banner']['on_load'], 16) & ~1) - patch.init[-1],
                          framework_base)
         self.assertIn('level_type_a', report['features'])

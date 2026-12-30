@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 """Unicorn: the experimental auto-arm IMU-task tick (features/photo/auto_arm.py) and its build rules.
 
 The tick is assembled at a test address with stub get / choice / Enhanced AF-C choice
@@ -21,7 +24,7 @@ from z30_extensions.features.photo import auto_arm_ui as ui
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / 'Z_30_0120.bin'
 CODE, STACK, RET = 0x30000000, 0x2000F000, 0x30100000
-GET, CHOICE, AFTRK = 0x30200000, 0x30200100, 0x30200200
+GET, CHOICE, AFTRK, TRK3D = 0x30200000, 0x30200100, 0x30200200, 0x30200300
 STATE = 0x20001000
 
 
@@ -35,9 +38,9 @@ class AutoArmTickTest(unittest.TestCase):
         for a, n in ((CODE, 0x1000), (0x20000000, 0x10000), (0x30200000, 0x1000), (RET, 0x1000),
                      (0xC1810000, 0x20000), (0xC18E0000, 0x10000), (0xC2010000, 0x10000), (0xC2370000, 0x10000), (0x10450000, 0x20000)):
             u.mem_map(a, n)
-        raw = assemble(aa.tick_source(CHOICE, GET, AFTRK if exclusive else None), CODE, 320)
+        raw = assemble(aa.tick_source(CHOICE, GET, (AFTRK, TRK3D) if exclusive else ()), CODE, aa.TICK_BYTES)
         u.mem_write(CODE, raw)
-        self.menu, self.aftrk, self.state_ok, self.calls, self.choice_calls = ui.ON, 0, True, [], 0
+        self.menu, self.aftrk, self.trk3d, self.state_ok, self.calls, self.choice_calls = ui.ON, 0, 0, True, [], 0
 
         def ret(v):
             u.reg_write(UC_ARM_REG_R0, v & 0xFFFFFFFF); u.reg_write(UC_ARM_REG_PC, u.reg_read(UC_ARM_REG_LR))
@@ -49,12 +52,14 @@ class AutoArmTickTest(unittest.TestCase):
                 self.choice_calls += 1; ret(self.menu)
             elif addr == AFTRK:
                 ret(self.aftrk)
+            elif addr == TRK3D:
+                ret(self.trk3d)
             elif addr == aa.ENTER_TRACKING:
                 r0 = u.reg_read(UC_ARM_REG_R0)
                 self.assertEqual(u.mem_read(r0, 1), b'\0')          # &byte 0, as the OK handler
                 self.assertEqual(u.reg_read(UC_ARM_REG_SP) % 8, 0)   # AAPCS alignment at the call
                 self.calls.append(self.now); ret(0)
-        for a in (GET, CHOICE, AFTRK, aa.ENTER_TRACKING):
+        for a in (GET, CHOICE, AFTRK, TRK3D, aa.ENTER_TRACKING):
             u.hook_add(UC_HOOK_CODE, hook, begin=a, end=a + 1)
         self.idle_photo_auto_area()
 
@@ -159,9 +164,20 @@ class AutoArmTickTest(unittest.TestCase):
         self.run_ticks(10_000, 14_000)
         self.assertEqual(self.calls, [])
 
-    def test_without_af_tracker_no_exclusion_call(self):
+    def test_3d_tracking_shows_its_own_box_in_af_c_only(self):
+        self.trk3d = 1                              # it brings the box up itself, from another task
+        self.run_ticks(10_000, 14_000)
+        self.assertEqual(self.calls, [])
+        self.put8(aa.AF_MODE, aa.AF_S)              # AF-S: 3D tracking shows no box there
+        self.run_ticks(14_000, 14_500)
+        self.assertEqual(len(self.calls), 1)
+        self.put8(aa.AF_MODE, aa.AF_C); self.trk3d = 0
+        self.run_ticks(20_000, 20_500)
+        self.assertEqual(len(self.calls), 2)        # switched OFF: the tracking box takes over
+
+    def test_alone_no_exclusion_call(self):
         self.make(False)
-        self.aftrk = 1                              # never asked
+        self.aftrk = self.trk3d = 1                 # never asked
         self.run_ticks(10_000, 10_500)
         self.assertEqual(len(self.calls), 1)
 
@@ -180,16 +196,11 @@ class AutoArmBuildRulesTest(unittest.TestCase):
         self.assertNotIn('auto-arm', FULL_FEATURES)
 
     def test_text_slots_and_page(self):
-        from z30_extensions.features.menu.slots import BLOCKS, STOCK_SLOTS, HIGH_SLOT_COUNT
-        mine = {ui.TITLE_SLOT, ui.CURRENT_SLOT, *ui.LABEL_SLOTS, *ui.MARK_SLOTS}
-        self.assertEqual(len(mine), 6)                  # title and root share one slot
+        from z30_extensions.features.menu.slots import BLOCKS, STOCK_SLOTS
+        mine = {ui.PAGE.ROOT_SLOT, ui.PAGE.CURRENT_SLOT}
+        self.assertEqual(mine, {202, 203})
         self.assertFalse(mine & STOCK_SLOTS)
-        others = {s for k, (b, n) in BLOCKS.items() if not k.startswith('aarm') and k != 'modules'
-                  for s in range(b, b + n)}
-        self.assertFalse(mine & others)
-        base, size = BLOCKS['modules']                  # borrowed: research-only module host block
-        self.assertTrue(all(base <= s < base + size for s in mine))
-        self.assertTrue(all(s < HIGH_SLOT_COUNT for s in mine))
+        self.assertFalse(mine & {s for k, (b, n) in BLOCKS.items() if k != 'aarm' for s in range(b, b + n)})
         self.assertEqual(ui.DEFAULT, ui.OFF)
         self.assertEqual(ui.PAGE_INDEX, 986)   # 981 is level type on main (camera freeze, 2026-12-07)
 
@@ -206,7 +217,7 @@ class AutoArmBuildRulesTest(unittest.TestCase):
                 self.assertIn('auto_arm', f)
                 self.assertIn(f['auto_arm']['tick'], f['imu_hook'].get('every_tick', []) if 'imu_hook' in f else
                               [f['auto_arm']['tick']])       # imu-embedding reports its own stub
-                self.assertEqual(f['auto_arm']['exclusive_with'], 'af-tracker in AF-C (Enhanced AF-C ON wins there; AF-S unaffected)')
+                self.assertEqual(f['auto_arm']['exclusive_with'], ['Enhanced AF-C', '3D tracking'])
                 self.assertNotEqual(hashlib.sha256(out).digest(), hashlib.sha256(full).digest())
 
     @unittest.skipUnless(SOURCE.is_file(), 'stock firmware not present')
@@ -222,18 +233,40 @@ class AutoArmBuildRulesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'needs af-tracker or gyro-evr'):
             card.build_card(stock, ['auto-arm', 'photo-zebra'], resident)
 
-    def test_refused_with_the_module_host(self):
+    @unittest.skipUnless(SOURCE.is_file(), 'stock firmware not present')
+    def test_a_saved_row_is_read_and_kept(self):
+        """The AAR1 record keeps its layout: (unused, row, 0, 0)."""
+        import sys
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from verify_sound_settings import Fixture
+        from z30_extensions.build import build
+        from z30_extensions.container import extract_eg
+        from z30_extensions.host.config import CFG_CAMERA_PATH, pack_config, unpack_config
+        stock = extract_eg(SOURCE.read_bytes())
+        image, report = build(stock, ['shutter-sound', 'auto-arm'])
+        f = {k: int(v, 16) for k, v in report['features']['auto_arm_control']['functions'].items()}
+        for stored, row in ((0, ui.OFF), (1, ui.ON), (None, ui.OFF)):
+            with self.subTest(stored=stored):
+                files = {} if stored is None else {CFG_CAMERA_PATH: pack_config({ui.MAGIC: (0, stored, 0, 0)})}
+                fx = Fixture(stock, image, report, files, properties={})
+                self.assertEqual(fx.call(f['aarm_choice']), row)
+                fx.u.mem_write(fx.call(f['aarm_get']), struct.pack('<I', 1 - row))
+                self.assertEqual(fx.call(f['aarm_save']), 1)
+                self.assertEqual(unpack_config(files[CFG_CAMERA_PATH])[ui.MAGIC], (0, 1 - row, 0, 0))
+
+    def test_refused_with_the_card_mods_page(self):
         from z30_extensions.features.menu import framework
-        with self.assertRaisesRegex(ValueError, 'module host text slots'):
-            framework.add(object(), aarm=True, modules=True)
+        with self.assertRaisesRegex(ValueError, 'same page number'):
+            framework.add(object(), aarm=True, mods=True)
 
     @unittest.skipUnless(SOURCE.is_file(), 'stock firmware not present')
     def test_full_without_auto_arm_is_unchanged(self):
-        """The integration branch adds nothing to full: same bytes as upstream v0.8.1."""
+        """auto-arm adds nothing to full: upstream e587d80 merged with PR 106 (6c0da3d), plus the soft focus
+        tag WSF1 and the photo / movie fix in tracking3d/tracking.py."""
         from z30_extensions.container import extract_eg
         from z30_extensions.build import build
         out, _ = build(extract_eg(SOURCE.read_bytes()), 'full')
-        self.assertEqual(hashlib.sha256(out).hexdigest()[:12], '9b7f8287678a')
+        self.assertEqual(hashlib.sha256(out).hexdigest()[:12], 'a824f6ae0209')
 
 
 if __name__ == '__main__':

@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: LicenseRef-Wonder-Lantern-Community
 # Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 # See licenses/Wonder-Lantern.txt and THIRD_PARTY_NOTICES.md.
 """Native Z30 routines of the extension menu framework.
 
 The framework owns the state block, the root page, the error popup and the
-routing of every registered page. The shutter sound is an optional part: it
-hands in the fragments for its own pages (`sound_ui.SoundFragments`); without
-it the root page only lists the feature pages.
+routing of every registered page.
 """
-from .layout import ROOT_BLANK_OBJECT, ENTRY_SLOT, TITLE_SLOT, EMPTY_SLOT, CURRENT_SLOT, POPUP_BODY_SLOT, POPUP_OK_SLOT, POPUP_INDEX, POPUP_ID, PAGE_INDEX, PAGE_OFFSET, SOUND_GROUP_INDEX, SOUND_GROUP_TITLE_SLOT, STATE_ANCHOR, MAGIC, RESULT, SETTINGS_FD
+from .layout import ROOT_BLANK_OBJECT, ENTRY_SLOT, TITLE_SLOT, EMPTY_SLOT, CURRENT_SLOT, POPUP_BODY_SLOT, POPUP_OK_SLOT, POPUP_INDEX, POPUP_ID, PAGE_INDEX, PAGE_OFFSET, STATE_ANCHOR, MAGIC, RESULT, SETTINGS_FD
 from ...assembly import constant, invoke
 
 
@@ -26,10 +25,10 @@ def list_top(page_offset, state='r0'):
 
 
 def ui_code(f, strings, errors, anchor_table, template, child_templates, pages=(), sidebar_parent=None,
-            group=None, sound=None, popup_offset=None, allocation_size=None, ensure_root=False, states=()):
+            group=None, popup_offset=None, allocation_size=None, ensure_root=False, states=()):
     """Code of the framework functions.
 
-    sound: sound_ui.SoundFragments or None. popup_offset / allocation_size:
+    popup_offset / allocation_size:
     where the popup object sits and where the first page starts.
     """
     code = {}
@@ -105,57 +104,34 @@ def ui_code(f, strings, errors, anchor_table, template, child_templates, pages=(
     status_draw = ''
     if status:
         s, card = status['strings'], status['card']
-        def put(string, slot):
-            load_slot = f'movw r1,#{slot};' if slot >= 256 else f'movs r1,#{slot};'
-            return f"{c('r0',s[string])}{load_slot}movs r2,#0;{call('text')}"
-        from .framework import (STATUS_LABEL_SLOTS as L, STATUS_VALUE_SLOTS as V, STATUS_ROOT_VALUE_SLOT,
-                                CARD_LOADED, STATUS_SHARED_ROWS)
+        from .framework import STATUS_ROOT_VALUE_SLOT, CARD_LOADED
         from ..card.loader import CELL
-        category_labels += ''.join(put(key, L[key]) for key in status['system'] if key not in STATUS_SHARED_ROWS)
-        # The info rows sit in a shared slot pool (menu/slots.py choice6): written only while the
-        # Status page draws, never by the global refresh, which every extension page runs.
+        # The Status rows sit in a scrolling 8-row screen ring (4 dedicated low slots +
+        # 4 shared pool choice6 slots): written by status_rows when the Status page opens,
+        # draws or scrolls, never by the global refresh.
         code['status_info'] = f"""push {{r4,lr}};
-            {''.join(put(key, L[key]) + put(f'{key}_value', V[key]) for key in status['system'] if key in STATUS_SHARED_ROWS)}
+            {call('get')}cmp r0,#0;beq si_zero;
+            {c('r1', status['page_offset'])}add r0,r0,r1;
+            si_zero:{call('status_rows')}
             pop {{r4,pc}};"""
-        status_draw = f"ldrh r0,[r4,#2];{c('r1',status['index'])}cmp r0,r1;bne status_done;{call('status_info')}status_done:"
-        if status.get('banner_debug'):
-            # Diagnostic builds: the ready banner's readout instead of the build tag.
-            category_labels += f"{invoke(status['banner_debug']['text'])}movs r1,#{V['version']};movs r2,#0;{call('text')}"
-        else:
-            category_labels += put('version_value', V['version'])
-        category_labels += put('features_value', V['features'])
-        # r6 counts problems: a card patch not cleanly loaded, a settings save that failed.
-        card_value = (f"""{c('r0',CELL)}ldrh r1,[r0];movw r2,#{CARD_LOADED};cmp r1,r2;beq st_card_ok;
-            adds r6,#1;{c('r0',s['check'])}b st_card_put;st_card_ok:{c('r0',s['loaded'])}st_card_put:"""
-                      if card else c('r0', s['built_in']))
+        status_draw = (f"ldrh r0,[r4,#2];{c('r1',status['index'])}cmp r0,r1;bne status_done;"
+                       f"mov r0,r4;{call('status_rows')}status_done:{call('diag_tick')}")
+        route_action = (f"ldrh r2,[r4,#2];{c('r12',status['index'])}cmp r2,r12;bne not_status;"
+                        f"{call('status_action')}b action_done;not_status:") + route_action
+        page_restore += call('diag_restore')
+        # Global refresh writes only the Status root value (Normal / Check); never touches pool slots.
+        card_check = (f"""{c('r0',CELL)}ldrh r1,[r0];movw r2,#{CARD_LOADED};cmp r1,r2;beq st_card_ok;
+            adds r6,#1;st_card_ok:""" if card else '')
         category_labels += f"""{call('get')}mov r5,r0;movs r6,#0;
-            {card_value}movs r1,#{V['card']};movs r2,#0;{call('text')}
-            {c('r0',s['saved'])}cmp r5,#0;beq st_saved_put;{c('r1',status['flag_offset'])}ldr r1,[r5,r1];cmp r1,#0;beq st_saved_put;
-            adds r6,#1;{c('r0',s['not_saved'])}st_saved_put:movs r1,#{V['settings']};movs r2,#0;{call('text')}
-            {c('r0',s['normal'])}cmp r6,#0;beq st_root_put;{c('r0',s['check'])}
+            {card_check}
+            cmp r5,#0;beq st_root_chk;{c('r1',status['flag_offset'])}ldr r1,[r5,r1];cmp r1,#0;beq st_root_chk;
+            adds r6,#1;
+            st_root_chk:{c('r0',s['normal'])}cmp r6,#0;beq st_root_put;{c('r0',s['check'])}
             st_root_put:movs r1,#{STATUS_ROOT_VALUE_SLOT};movs r2,#0;{call('text')}"""
-    group_copy = group_labels = ''
     if group:
         allocation_size = group['allocation_size']
-        if sound:
-            group_copy = f"""{c('r5',group['page_offset'])}add r5,r4,r5;mov r0,r5;
-                {c('r1',group['template'])}movs r2,#44;{native(0x10199bdc)}
-                add r0,r4,#{PAGE_OFFSET};str r0,[r5,#4];"""
-            group_labels = f"{c('r0',strings['sound_title'])}movs r1,#{SOUND_GROUP_TITLE_SLOT};movs r2,#0;{call('text')}"
-            getter_check += f"{c('r12',SOUND_GROUP_INDEX)}cmp r1,r12;beq sound_group_page;"
-            getter_result += f"""sound_group_page:push {{r1-r3,lr}};{call('get')}cmp r0,#0;beq ret;
-                {c('r2',group['page_offset'])}b add_page;"""
-            route_extra += f"beq owned;{c('r2',group['page_offset'])}add r2,r0,r2;cmp r4,r2;"
-            action_extra = f"""{c('r0',PAGE_INDEX)}cmp r6,r0;bne sound_controls;
-                {action_extra}
-                cmp r5,#{group['order'].index('sound')};bne done;
-                movs r0,#0;str r0,[r4,#{RESULT}];
-                {c('r1',group['page_offset'])}add r1,r4,r1;strh r0,[r1,#22];strh r0,[r1,#24];
-                movs r0,#2;{c('r1',SOUND_GROUP_INDEX)}{native(0x1045f732)}b done;
-                sound_controls:"""
-        else:
-            action_extra = f"""{c('r0',PAGE_INDEX)}cmp r6,r0;bne done;
-                {action_extra} b done;"""
+        action_extra = f"""{c('r0',PAGE_INDEX)}cmp r6,r0;bne done;
+            {action_extra} b done;"""
     sidebar_refresh = ''
     if sidebar_parent:
         sidebar_refresh = f"""{c('r0',sidebar_parent)}ldr r0,[r0,#12];cmp r0,#0;beq done;
@@ -193,30 +169,28 @@ def ui_code(f, strings, errors, anchor_table, template, child_templates, pages=(
             mov r0,r4; {c('r1',allocation_size)} {native(0x10199c40)}
             mov r0,r4; {c('r1',anchor_table)} movs r2,#32; {native(0x10199bdc)}
             add r0,r4,#{PAGE_OFFSET}; {c('r1',template)} movs r2,#44; {native(0x10199bdc)}
-            {sound.ensure_pages if sound else ''}
             {c('r5',popup_offset)} add r5,r4,r5; mov r0,r5;
             {c('r1',child_templates[POPUP_INDEX])} movs r2,#44; {native(0x10199bdc)}
             add r0,r4,#{PAGE_OFFSET};str r0,[r5,#4];
-            {page_copy} {group_copy} {category_copy} {c('r0',MAGIC)} str r0,[r4,#56];str r6,[r4,#60];mvn r0,#0;str r0,[r4,#112];str r0,[r4,#{SETTINGS_FD}];
-            dmb ish;{c('r0',STATE_ANCHOR)} str r4,[r0,#16];{sound.ensure_restore if sound else ''}{page_restore}mov r0,r4;
+            {page_copy} {category_copy} {c('r0',MAGIC)} str r0,[r4,#56];str r6,[r4,#60];mvn r0,#0;str r0,[r4,#112];str r0,[r4,#{SETTINGS_FD}];
+            dmb ish;{c('r0',STATE_ANCHOR)} str r4,[r0,#16];{page_restore}mov r0,r4;
             unlock:{c('r1',STATE_ANCHOR+20)}movs r2,#0;dmb ish;str r2,[r1];
             done: pop {{r4-r6,pc}};
         """
-    # Labels: the sound part (when present) starts with the entry and title from its
-    # fixed table and leaves the state in r4 for the popup text.
+    # Leaves the state in r4 for the popup text.
     plain_labels = f"""{c('r0',strings['entry'])}movs r1,#{ENTRY_SLOT};movs r2,#0;{call('text_entry')}
             {c('r0',strings['title'])}movs r1,#{TITLE_SLOT};movs r2,#0;{call('text')}
             {call('get')} mov r4,r0;
             {c('r0',strings['empty'])} movs r1,#{EMPTY_SLOT};movs r2,#0;{call('text')}
             {c('r0',strings['current'])} movs r1,#{CURRENT_SLOT};movs r2,#0;{call('text')}"""
     code['labels']=f"""
-            push {{r4-r8,lr}};{sound.labels if sound else plain_labels}
+            push {{r4-r8,lr}};{plain_labels}
             {c('r0',strings['empty'])}cmp r4,#0;beq popup_text;
             ldr r1,[r4,#{RESULT}];cmp r1,#8;bhi popup_text;
             {c('r0',errors)}ldr r0,[r0,r1,lsl #2];
             popup_text:movs r1,#{POPUP_BODY_SLOT};movs r2,#0;{call('text')}
             {c('r0',strings['ok'])}movs r1,#{POPUP_OK_SLOT};movs r2,#0;{call('text')}
-            done:{page_labels}{group_labels}{category_labels} movs r0,#0;pop {{r4-r8,pc}};
+            done:{page_labels}{category_labels} movs r0,#0;pop {{r4-r8,pc}};
         """
 
     # The stock layout constructs a static text widget (kind 1). Nikon's
@@ -230,14 +204,31 @@ def ui_code(f, strings, errors, anchor_table, template, child_templates, pages=(
     page_draw = ''.join(f"ldrh r0,[r4,#2];{constant('r1',page['index'])}cmp r0,r1;bne {page['key']}_drawn;"
                         f"mov r0,r4;{invoke(f[page['draw']])}{page['key']}_drawn:"
                         for page in pages if page.get('draw'))
+    dim_strength = ''
+    if 'plutst_open' in f:
+        from ..photo.photo_lut_strength_ui import PAGE as STRENGTH_PAGE
+        ROOT_SLOT, ST_VALUE = STRENGTH_PAGE.ROOT_SLOT, STRENGTH_PAGE.CURRENT_SLOT
+        # Native row enabled flag (+0x2c), for both the label and value widget.
+        dim_strength = f"""
+            push {{r0,r1}};{call('plut_get')}movs r1,#0;cbz r0,set_enabled;
+            ldr r0,[r0];cmp r0,#0;it ne;movne r1,#1;
+            set_enabled:mov r0,r8;{native(0x1045469e)}pop {{r0,r1}};
+        """
+    def bind(part):
+        if not dim_strength:
+            return call('text_bind')
+        slot = ROOT_SLOT if part == 'label' else ST_VALUE
+        return (f"cmp r1,#{slot};bne bind_{part};"
+                + dim_strength.replace('set_enabled', 'enabled_' + part)
+                + f"bind_{part}:" + call('text_bind'))
     code['render']=f"""
             push {{r4-r8,lr}};mov r4,r0;{call('labels')}{status_draw}{page_draw}
             ldr r5,[r4,#36];cmp r5,#0;beq done;ldr r6,[r4,#40];movs r7,#0;
             next_row:ldrh r0,[r6,#20];cmp r7,r0;bhs header;
             mov r0,r5;movs r1,#1;mov r2,r7;{native(0x1045745e)} movs r8,r0;beq no_label;
-            ldr r0,[r6,#12];movs r1,#28;mla r0,r7,r1,r0;ldr r1,[r0];mov r0,r8;{call('text_bind')}
+            ldr r0,[r6,#12];movs r1,#28;mla r0,r7,r1,r0;ldr r1,[r0];mov r0,r8;{bind('label')}
             no_label:mov r0,r5;mov r1,r7;movs r2,#0;{native(0x104574a8)} movs r8,r0;beq no_value;
-            ldr r0,[r6,#12];movs r1,#28;mla r0,r7,r1,r0;ldr r1,[r0,#20];mov r0,r8;{call('text_bind')}
+            ldr r0,[r6,#12];movs r1,#28;mla r0,r7,r1,r0;ldr r1,[r0,#20];mov r0,r8;{bind('value')}
             no_value:adds r7,#1;b next_row;
             header:ldr r1,[r4,#12];{c('r0',0xa18)}{native(0x10454210)}
             cmp r0,#0;beq done;mov r8,r0;
@@ -258,8 +249,7 @@ def ui_code(f, strings, errors, anchor_table, template, child_templates, pages=(
             {c('r0',POPUP_INDEX)}cmp r6,r0;bne not_popup;
             movs r0,#0;str r0,[r4,#{RESULT}];ldr r1,[r8,#4];ldrh r1,[r1,#2];
             movs r0,#2;{native(0x1045f732)}b done;not_popup:
-            {sound.action_pages if sound else ''}
-            {category_actions} {action_extra} {sound.action_controls if sound else ''}
+            {category_actions} {action_extra}
             redraw:ldr r0,[r4,#{RESULT}];cmp r0,#0;beq render_page;
             mov r0,r8;{call('show_error')}b done;
             render_page:{call('labels')}
@@ -276,7 +266,7 @@ def ui_code(f, strings, errors, anchor_table, template, child_templates, pages=(
             ret:pop {{r1-r3,pc}};"""
     code['getter']=f"""
             cmp r0,#2;bne original;{c('r12',POPUP_INDEX)}cmp r1,r12;beq popup_page;
-            {getter_check} {sound.getter_pages if sound else root_only}
+            {getter_check} {root_only}
             {getter_result} original:cmp r0,#7;mov r2,r0;mov.w r0,#0;bhs outside;{c('r0',0xc2006594)}
             .balign 4;ldr.w pc,[pc,#0];.word 0x1045720b;outside:bx lr;
             popup_page:push {{r1-r3,lr}};{call('get')}cmp r0,#0;beq ret;
@@ -293,7 +283,7 @@ def ui_code(f, strings, errors, anchor_table, template, child_templates, pages=(
     code['route']=f"""
             push {{r0-r4,lr}};mov r4,r0;{call('get')}cmp r0,#0;beq original;
             {c('r2',popup_offset)}add r2,r0,r2;cmp r4,r2;beq owned;
-            add r2,r0,#{PAGE_OFFSET};cmp r4,r2;{sound.route_pages if sound else ''}{route_extra} bne original;
+            add r2,r0,#{PAGE_OFFSET};cmp r4,r2;{route_extra} bne original;
             owned:ldr r3,[sp,#4];{c('r2',0x256)}cmp r3,r2;beq activate;
             {c('r2',0x25b)}cmp r3,r2;beq activate;
             {c('r2',0x26f)}cmp r3,r2;beq activate;
@@ -303,9 +293,11 @@ def ui_code(f, strings, errors, anchor_table, template, child_templates, pages=(
             original:pop {{r0-r4,lr}};push {{r4-r10,lr}};movs r5,r0;mov r6,r1;
             .balign 4;ldr.w pc,[pc,#0];.word 0x103ce80d;
         """
-    # A failed settings save (RESULT 8) also marks the status page until the next start.
+    # A failed settings save (RESULT 8) also marks the status page until the next start;
+    # any error popup also notifies the diagnostic logger (immediate flush when Auto log is ON).
     save_flag = (f"""ldr r1,[r0,#{RESULT}];cmp r1,#8;bne no_save_flag;
-        {c('r1',status['flag_offset'])}movs r2,#1;str r2,[r0,r1];no_save_flag:""" if status else '')
+        {c('r1',status['flag_offset'])}movs r2,#1;str r2,[r0,r1];no_save_flag:
+        push {{r0,r1}};{call('diag_on_error')}pop {{r0,r1}};""" if status else '')
     code['show_error']=f"""
         push {{r4,lr}};mov r4,r0;{call('get')}cmp r0,#0;beq done;{save_flag}
         {c('r1',popup_offset)}add r1,r0,r1;str r4,[r1,#4];

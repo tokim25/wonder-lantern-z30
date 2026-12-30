@@ -5,7 +5,7 @@ You run this, on a camera you can recover. Keep stock `Z_30_0120.bin` and a know
 ## A. Install and recovery (stop at the first failure)
 
 1. Flash `full auto-arm` via Setup, Firmware version. Live view comes up; version shows C 1.20.
-2. Focus & display shows Enhanced AF-C (ON) and Tracking box (OFF).
+2. Focus & display shows Enhanced AF-C (ON); Photo shows Tracking box (OFF).
 3. Update from this build: reflash it, then a known-good EG. Both succeed.
 
 ## B. Standard (both OFF)

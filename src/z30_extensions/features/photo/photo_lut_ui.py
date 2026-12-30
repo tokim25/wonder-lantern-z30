@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: LicenseRef-Wonder-Lantern-Community
 # Copyright (c) 2026 Wonder Lantern Z30 contributors
-"""Photo LUT menu page: choose OFF or one of the LUTs on the card (LUT01..16 .YF4, 64 MiB),
-saved to WL-PLUT.CFG (tag WPL2).
+# https://github.com/WonderLantern/wonder-lantern-z30
+"""Photo LUT menu page: choose OFF or one of the LUTs on the card (LUT01..16 .YF4),
+saved with Cloud Color in WL.CFG (WCL1), importing legacy WPL2.
 
 A scrolling choice list as the stock menus (2026-12-08): OFF and the LUTs on the card only
-(photo_lut core: a slot with a valid .YF4 header; every slot when the card has none), each
+(photo_lut core: slots with valid .YF4 headers), each
 "NN <title from the .YF4 header>", '*' on the chosen one. Eight rows a screen; longer lists
 scroll with the stock list and its scrollbar. OK chooses and goes back. The strength is a
 row and page of its own (photo_lut_strength_ui).
@@ -15,10 +16,20 @@ rows, and the page object points at the copy. Row i takes text slots ROW_SLOTS[i
 eight rows on screen are always eight different slots, written for the rows from the first
 visible one (page +24) whenever the page opens, draws (the framework's render calls
 plut_rows) or moves.
+
+Moving is the stock list's own (keys, dial and touch alike): every stock path that changes
+the first visible row stores it and then rebuilds the row widgets with 0x1045C99C(page, 0).
+The framework's rows_build_hook (menu/scroll.py) runs at that entry and calls plut_rows, so
+the slots hold the new screen's rows before the widgets read them (2026-12-10: the old own up / down handlers repainted too late, and touch
+paging bypassed them and showed the previous screen's text).
 """
 import struct
-from ...assembly import assemble, constant as c, invoke as n
+from . import color_mode
+from ...assembly import assemble, constant as c, invoke as n, jump
 from ...host.photo_lut import SLOTS
+from .encode_timing import TL_BYTES
+from .parallel import PAR_BYTES
+from .pipeline import PIPE_BYTES
 from ..menu.layout import MAX_ROWS
 from ..menu.slots import BLOCKS, page_slots, shared
 from ..menu.ui import list_top
@@ -36,12 +47,22 @@ SCREEN_MARK_SLOTS = (MARK_SLOT, *range(_ROWS_BASE + 7, _ROWS_BASE + 11), _SPARE,
 ROW_SLOTS = tuple((SCREEN_LABEL_SLOTS[i % VISIBLE], SCREEN_MARK_SLOTS[i % VISIBLE]) for i in range(ROWS))
 MAGIC = 0x324C5057  # 'WPL2'
 STRENGTH = 64       # state: 0=100%, 1=75%, 2=50%, 3=25% (matches photo_lut.ST_STRENGTH)
-HEADER = 104        # state: the page header copy (7 words; the core uses +0..+67)
-STATE_BYTES = HEADER + 28
+HEADER = 104        # state: the page header copy (7 words; the core uses +0..+83)
+# photo_lut keeps its history of the last photos' LUT times after the header copy.
+STATE_BYTES = HEADER + 28 + 8 * 32 + TL_BYTES + PAR_BYTES + PIPE_BYTES   # history, timeline, par_for, pipeline
+LAST_LUT = STATE_BYTES
+FAILED_SLOT = LAST_LUT + 4
+PENDING = LAST_LUT + 8
+# The last SHOT_RECORDS photos being encoded, each {capture context, the LUT its first image got
+# (0 = none), ms clock of its last encode}. photo_lut's hook gives the other images of a photo the
+# LUT of the first one.
+SHOT_LIST = LAST_LUT + 12
+SHOT_RECORDS, SHOT_RECORD_BYTES = 4, 12
+STATE_BYTES += 12 + SHOT_RECORDS * SHOT_RECORD_BYTES
 SIZES = dict(plut_get=96, plut_list=128, plut_labels=160, plut_rows=640, plut_header=128,
-             plut_open=352, plut_action=352, plut_up=128, plut_down=128, plut_select=224,
+             plut_open=352, plut_action=352, plut_select=224,
              plut_set_strength=192,
-             plut_save=640, plut_restore=640, plut_close=128)
+             plut_save=64, plut_restore=640, plut_close=128)
 TITLE = ('照片 LUT', '照片 LUT')
 
 
@@ -55,6 +76,7 @@ def prepare(plan, f, resources, allocation_size):
     #   +0 hook, +4 release, +8 ensure, +12 scan, +16 preview, +20 slot_name, +24 next_slot, +28 hud
     core_cell = plan.alloc(bytes(4))
     f['plut_core_cell'] = core_cell
+    f['color_save'] = plan.alloc(bytes(color_mode.SAVE_BYTES))
     path = plan.alloc(b'A:\\WL-PLUT.CFG\0')
     call = lambda name: n(f[name])
     from ..sound.settings import settings_code
@@ -65,8 +87,9 @@ def prepare(plan, f, resources, allocation_size):
         load_sound=False, restore_enabled=True,
     )
     codes = {new: persistence[old] for old, new in (
-        ('save_settings', 'plut_save'), ('restore_settings', 'plut_restore'),
+        ('restore_settings', 'plut_restore'),
         ('settings_close', 'plut_close'))}
+    codes['plut_save'] = f"push {{r4,lr}};movs r0,#{color_mode.LUT};{call('color_save')}pop {{r4,pc}};"
     codes['plut_get'] = (
         f'push {{r4,lr}};{call("get")}cmp r0,#0;beq done;'
         f'{c("r1", state_offset)}add r0,r0,r1;done:pop {{r4,pc}};'
@@ -142,7 +165,7 @@ def prepare(plan, f, resources, allocation_size):
         f'{c("r5", page_offset)}add r5,r0,r5;'
         f'{c("r2", core_cell)}ldr r2,[r2];cmp r2,#0;beq listed;movs r0,#1;{core(12)}blx r2;'
         f'listed:mov r0,sp;{call("plut_list")}mov r6,r0;movs r4,#0;'
-        f'{call("plut_get")}cmp r0,#0;beq sized;ldr r1,[r0];'
+        f'{call("plut_get")}cmp r0,#0;beq sized;ldr r1,[r0];cmp r1,#0;it eq;ldreq r1,[r0,#{LAST_LUT}];'
         'find:ldrb r2,[sp,r4];cmp r2,r1;beq sized;adds r4,#1;cmp r4,r6;blo find;movs r4,#0;'
         f'sized:mov r0,r5;mov r1,r6;{call("plut_header")}'
         # first visible row: the 8-row screen holding the chosen row (matches stock paging).
@@ -152,14 +175,16 @@ def prepare(plan, f, resources, allocation_size):
         f'mov r0,r5;PLUT_IDS;ldr r1,[r1,r4,lsl #2];{n(0x1045d54c)}'
         'done:movs r0,#0;add sp,#24;pop {r4-r6,pc};'
     )
+    # Stage the candidate until WCL1 is written.
     # OK on a row: choose it (save, instant live-view preview; the 64 MiB table loads on the
-    # first capture) and go back.
+    # first capture) and go back. A failed save puts the previous LUT back: the preview is not
+    # refreshed then, and captures used the new slot under the old LUT's live view (#93).
     codes['plut_action'] = (
         f'push {{r4-r7,lr}};sub sp,#28;mov r4,r0;'
         f'ldrh r5,[r4,#22];ldrh r0,[r4,#24];add r5,r5,r0;'
         f'{call("plut_get")}movs r6,r0;beq redraw;'
         f'mov r0,sp;{call("plut_list")}mov r7,r0;cmp r5,r7;bhs redraw;ldrb r1,[sp,r5];'
-        f'str r1,[r6];dmb ish;{call("plut_save")}cmp r0,#1;beq preview;'
+        f'adds r1,#1;str r1,[r6,#{PENDING}];dmb ish;{call("plut_save")}movs r1,#0;str r1,[r6,#{PENDING}];cmp r0,#1;beq preview;'
         f'mov r0,r4;{call("show_error")}b done;'
         f'preview:{ui_preview("back")}'
         'ldr r1,[r6];cmp r1,#0;bne back;movs r0,#0;str r0,[r6,#24];'
@@ -167,36 +192,30 @@ def prepare(plan, f, resources, allocation_size):
         f'redraw:mov r0,r4;{call("plut_rows")}'
         'done:movs r0,#0;add sp,#28;pop {r4-r7,pc};'
     )
-    # Up / down: the stock list moves the cursor and scrolls (0x1045FA65 / 0x1045FA71). When
-    # the window moved (page +24 changed), re-run render (which writes the new rows via
-    # plut_rows and binds their widgets), mark the page widget tree dirty and repaint.
-    for name, stock in (('plut_up', 0x1045FA65), ('plut_down', 0x1045FA71)):
-        codes[name] = (f'push {{r4-r6,lr}};mov r4,r0;ldrh r6,[r4,#24];{c("r12", stock)}blx r12;mov r5,r0;'
-                       f'ldrh r1,[r4,#24];cmp r1,r6;beq done;'
-                       f'mov r0,r4;{call("render")}'
-                       f'ldr r6,[r4,#12];cmp r6,#0;beq draw;'
-                       f'mov r0,r6;movs r1,#1;{n(0x104546b0)}mov r0,r6;{n(0x10454226)}'
-                       f'draw:{c("r0", 0x10453ac3)}movs r1,#3;movs r2,#7;{n(0x10453fac)}'
-                       f'done:mov r0,r5;pop {{r4-r6,pc}};')
     # plut_set_strength(strength 0..3) -> 1: used by imenu-page2 double-row strip.
     # Also refreshes live-view MIPU preview immediately so strength changes show in real time.
     codes['plut_set_strength'] = (
         'push {r4-r6,lr};mov r5,r0;movs r4,#0;cmp r5,#3;bhi done;'
         f'{call("plut_get")}cmp r0,#0;beq done;mov r6,r0;'
-        f'str r5,[r6,#{STRENGTH}];dmb ish;{call("plut_save")}'
+        f'ldr r0,[r6];cbz r0,done;ldr r4,[r6,#{STRENGTH}];str r5,[r6,#{STRENGTH}];dmb ish;{call("plut_save")}cmp r0,#1;beq st_apply;str r4,[r6,#{STRENGTH}];movs r4,#0;b done;st_apply:'
         f'{ui_preview("st_ok")}'
         'st_ok:movs r4,#1;done:mov r0,r4;pop {r4-r6,pc};'
     )
     # plut_select(slot) -> 1 when the slot is stored: used by imenu-page2 and Fn+dial.
-    # Saves, then immediately refreshes the MIPU live-view preview (<1ms) without blocking on 64 MiB I/O.
+    # Saves, then immediately refreshes the MIPU live-view preview (<1ms) without waiting for the full table.
     codes['plut_select'] = (
-        f'push {{r4-r6,lr}};mov r5,r0;movs r4,#0;cmp r5,#{len(SLOTS) - 1};bhi done;'
-        f'{call("plut_get")}cmp r0,#0;beq done;mov r6,r0;str r5,[r6];dmb ish;{call("plut_save")}'
+        f'push {{r3-r7,lr}};mov r5,r0;movs r4,#0;cmp r5,#{len(SLOTS) - 1};bhi done;'
+        f'{call("plut_get")}cmp r0,#0;beq done;mov r6,r0;cmp r5,#0;beq valid;'
+        f'{c("r2", core_cell)}ldr r2,[r2];cmp r2,#0;beq done;subs r0,r5,#1;movs r1,#1;{core(24)}blx r2;cmp r0,r5;bne done;'
+        f'valid:adds r1,r5,#1;str r1,[r6,#{PENDING}];dmb ish;{call("plut_save")}movs r1,#0;str r1,[r6,#{PENDING}];cmp r0,#1;bne done;'
         f'{ui_preview("chosen")}'
         'cmp r5,#0;bne chosen;movs r0,#0;str r0,[r6,#24];'
-        'chosen:movs r4,#1;done:mov r0,r4;pop {r4-r6,pc};'
+        'chosen:movs r4,#1;done:mov r0,r4;pop {r3-r7,pc};'
     )
     end = state_offset + STATE_BYTES
+    if getattr(plan, 'shot_timing', False):
+        from .shot_timing import TRACE_BYTES
+        end += TRACE_BYTES
     ram_offset = None
     if not getattr(plan, 'card', False):
         # v105: photo_lut's writable buffers (the tail is read-only on the camera), 64-aligned
@@ -218,6 +237,6 @@ def finish(plan, f, extension, identifiers):
         default=0, page_index=PAGE_INDEX, page_offset=extension['page_offset'],
         state_offset=extension['state_offset'], core_cell=hex(f['plut_core_cell']),
         ram_offset=extension['ram_offset'],
-        settings_file='WL-PLUT.CFG', slots=list(SLOTS),
+        settings_file='Z30/WL.CFG', settings_tag='WCL1', slots=list(SLOTS),
         functions={name: hex(f[name] | 1) for name in SIZES},
     )

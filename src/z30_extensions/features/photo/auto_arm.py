@@ -14,10 +14,12 @@ every-tick call (plan.imu_extras, as net-priority), so it:
   * defaults to OFF (PR 37 review item 3; auto_arm_ui.py).
 
 On every IMU tick (about 50 ms in photo live view) it does nothing unless the menu row is
-ON and, in AF-C when af-tracker is built too, Enhanced AF-C is OFF: in AF-C the two are
-exclusive (Enhanced AF-C starts the same stock tracker itself; with the box already up it
-never starts, so with both ON the box would quietly replace it). Enhanced AF-C does nothing
-in AF-S, so there the box comes up whatever its menu says.
+ON and, in AF-C, the two features that start the same stock tracker themselves are OFF:
+  * Enhanced AF-C (af-tracker): with the box already up it never starts, so with both ON the
+    box would quietly replace it;
+  * 3D tracking (revision 8, tracking3d/tracking.py): it brings the box up itself, from another
+    task, and takes back only a box of its own.
+Neither brings up a box in AF-S, so there this one comes up whatever their menus say.
 It then calls the stock enter-tracking-mode function once when, for IDLE_MS, all of the
 PR 37 idle checks held:
   UI phase 0xC181F6FC is 1 or 2, UI state 0xC18292AC is 0, photo backend 0xC181B278 is 1,
@@ -54,17 +56,21 @@ RETRY_MS = 1500              # PR 37 WAIT (30 ticks at 50 ms)
 RESTORE_AFTER_MS = 3000      # no menu state yet: restore it once from here after boot (focus_lock.LOAD_AFTER_MS)
 
 
-def tick_source(choice, get, aftrk_choice=None):
+TICK_BYTES = 352
+
+
+def tick_source(choice, get, afc_choices=()):
     """The IMU-task tick. State words in the menu page state (auto_arm_ui IDLE_SINCE / LAST_CALL).
+    AFC_CHOICES: the menu rows (0 OFF, 1 ON) of the features that hold it back in AF-C.
 
     Until something has created the menu state, nothing runs; from RESTORE_AFTER_MS of uptime the
     tick asks the choice itself, which runs the framework's ensure once (the saved settings are
     restored from the card, as gyro_choice / aftrk_choice already do from the IMU task) and leaves the
     state in place, so a saved ON works after a reboot without opening the menu (embedded review)."""
-    # Enhanced AF-C acts only in AF-C, so it holds the box back only there (the user, 2026-12-04):
-    # in AF-S the box comes up whatever its menu says. r0 = AF mode - AF_S here.
-    exclusive = (f'cmp r0, #{AF_C - AF_S}; bne shared; {n(aftrk_choice)} cmp r0, #0; bne off; shared:'
-                 if aftrk_choice else '')
+    # They start the tracker only in AF-C, so they hold the box back only there (the user, 2026-12-04):
+    # in AF-S the box comes up whatever their menus say. r0 = AF mode - AF_S here.
+    held = ''.join(f'{n(other)} cmp r0, #0; bne off;' for other in afc_choices)
+    exclusive = f'cmp r0, #{AF_C - AF_S}; bne shared; {held} shared:' if held else ''
     return f'''
         push {{r4, r5, r6, lr}};
         {n(get)} cmp r0, #0; bne have;
@@ -103,15 +109,17 @@ def add(plan):
     choice, get = getattr(plan, 'aarm_choice', None), getattr(plan, 'aarm_get', None)
     if not choice or not get:
         raise ValueError('auto-arm needs its menu page (the menu framework)')
-    aftrk = getattr(plan, 'aftrk_choice', None)
-    tick = plan.alloc(bytes(320))
-    plan.put(tick, assemble(tick_source(choice, get, aftrk), tick, 320))
+    others = {name: getattr(plan, attribute, None) for name, attribute in (
+        ('Enhanced AF-C', 'aftrk_choice'), ('3D tracking', 'trk3d_choice'))}
+    others = {name: other for name, other in others.items() if other}
+    tick = plan.alloc(bytes(TICK_BYTES))
+    plan.put(tick, assemble(tick_source(choice, get, tuple(others.values())), tick, TICK_BYTES))
     # every IMU-task stub built after this (gyro-evr, af-tracker, imu-embedding, or the plain
     # one build.py adds at the end) calls it
     plan.imu_extras = list(getattr(plan, 'imu_extras', ())) + [tick]
     plan.features['auto_arm'] = dict(
         tick=hex(tick), enter_tracking=hex(ENTER_TRACKING), idle_ms=IDLE_MS, retry_ms=RETRY_MS,
-        exclusive_with='af-tracker in AF-C (Enhanced AF-C ON wins there; AF-S unaffected)' if aftrk else None,
+        exclusive_with=list(others), exclusive_in='AF-C (the other one wins there when ON; AF-S unaffected)' if others else None,
         apply='IMU task: photo shooting screen, no overlay, Auto-area AF-S or AF-C, idle; never leaves tracking',
         source='port of PR 37 modules/auto_arm (direct enter-tracking call) to an every-tick call',
         camera_verified=False)

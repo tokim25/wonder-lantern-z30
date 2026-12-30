@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LicenseRef-Wonder-Lantern-Community
 # Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 # See licenses/Wonder-Lantern.txt and THIRD_PARTY_NOTICES.md.
 """Owned UI labels using the native Chinese language/font configuration."""
 import struct
@@ -15,6 +16,8 @@ SIMPLIFIED, TRADITIONAL = 26, 27
 # label characters and ASCII (see platform/fonts.py), and every label is
 # checked against the extended fonts.
 UNICODE_STYLE = 120
+OUTLINE_STYLE = 101          # centered 36px with 2px black outline (0x000000FF), used by stock strips
+UNICODE_OUTLINE_STYLE = 89   # identical centered 36px 2px black outline, dedicated runtime slot for CJK
 TRANSLATIONS = {
     'Photo LUT': ('照片 LUT', '照片 LUT'),
     'Load SD LUT': ('加载 SD LUT', '載入 SD LUT'),
@@ -31,6 +34,10 @@ TRANSLATIONS = {
     'Wi-Fi buffer': ('Wi-Fi \u53d1\u9001', 'Wi-Fi \u50b3\u9001'),
     '64 KiB (stock)': ('64 KiB (stock)', '64 KiB (stock)'),
     'Photo zebra': ('照片高光显示', '照片高光顯示'),
+    'Pattern': ('样式', '樣式'),
+    'Pattern 1': ('图案1', '圖案1'),
+    'Pattern 2': ('图案2', '圖案2'),
+    'Threshold': ('强度', '強度'),
     'Portrait UI': ('竖拍显示', '豎拍顯示'),
     'NEF compression': ('NEF 压缩', 'NEF 壓縮'),
     'Lossless': ('无失真压缩', '無失真壓縮'),
@@ -52,6 +59,7 @@ TRANSLATIONS = {
     'Style': ('风格', '風格'),
     'Strength': ('强度', '強度'),
     'LUT strength': ('LUT 强度', 'LUT 強度'),
+    'Cloud Color': ('云创色彩', '雲創色彩'),
     'Soft focus': ('柔焦', '柔焦'),
     'White Mist': ('白柔', '白柔'),
     'Black Mist': ('黑柔', '黑柔'),
@@ -66,6 +74,10 @@ TRANSLATIONS = {
     'Gyroflow data': ('Gyroflow 数据', 'Gyroflow 數據'),
     '3D tracking': ('3D 跟踪', '3D 追蹤'),
     'AF frame colour': ('对焦框颜色', '對焦框顏色'),
+    'Subject shield': ('主体防遮挡', '主體防遮擋'),
+    'Track recovery': ('跟踪找回', '追蹤找回'),
+    'AF jump confirm': ('对焦跳动确认', '對焦跳動確認'),
+    'Compare': ('对比', '對比'),
     'Enhanced AF-C': ('AF-C 增强', 'AF-C 增強'),
     'Focus limit': ('对焦范围锁', '對焦範圍鎖'),
     'Near = now': ('近限 = 当前距离', '近限 = 目前距離'),
@@ -74,6 +86,12 @@ TRANSLATIONS = {
     'Network priority': ('网络优先级', '網路優先級'),
     'Level type': ('水平线类型', '水平線類型'),
     'Custom DISP': ('自定义 DISP', '自訂 DISP'),
+    'Red night mode': ('星空红光模式', '星空紅光模式'),
+    'Mode 1: Red': ('模式1: 全屏红光', '模式1: 全螢幕紅光'),
+    'Mode 1: Dim': ('模式1: 全屏暗红', '模式1: 全螢幕暗紅'),
+    'Mode 1: Ultra-dim': ('模式1: 极暗红', '模式1: 極暗紅'),
+    'Mode 2: Menu/UI red': ('模式2: 菜单与图标红', '模式2: 選單與圖示紅'),
+    'Mode 2: Menu/UI dim': ('模式2: 菜单与图标暗红', '模式2: 選單與圖示暗紅'),
     'Level': ('水平线', '水平線'),
     'Histogram': ('直方图', '直方圖'),
     'Detailed info': ('详细信息', '詳細資訊'),
@@ -88,11 +106,21 @@ TRANSLATIONS = {
     'Detail+Hist': ('详细+直方图', '詳細+直方圖'),
     'All (Stock)': ('全部(原厂)', '全部(原廠)'),
     'All (Type A)': ('全部(Type A)', '全部(Type A)'),
+    'Pre-capture': ('预拍摄', '預拍攝'),
+    '3 frames': ('3 张', '3 張'), '5 frames': ('5 张', '5 張'),
+    'Restart camera': ('请重启相机', '請重啟相機'),
+    'No RAW+JPEG': ('不支持 RAW+JPEG', '不支援 RAW+JPEG'),
+    'Live Photo': ('实况照片', '實況照片'),
+    'No frames': ('没有画面', '沒有畫面'), 'Not ready': ('未就绪', '未就緒'),
+    'Cannot switch': ('无法切换', '無法切換'), 'Encoder error': ('编码错误', '編碼錯誤'),
+    'Too short': ('时间太短', '時間太短'), 'No JPEG': ('没有 JPEG', '沒有 JPEG'),
+    'Clip error': ('视频错误', '視訊錯誤'), 'Write error': ('写入失败', '寫入失敗'),
+    'Shutter too slow': ('快门过慢', '快門過慢'),
     'ISO x2: Auto': ('连按ISO切换自动', '連按ISO切換自動'),
     'Default': ('默认', '預設'), 'High': ('较高', '較高'), 'Aggressive': ('更高', '更高'),
     'Reset all lenses': ('重置所有镜头', '重置所有鏡頭'),
     'Disable': ('关闭', '關閉'), 'Enable': ('开启', '開啟'),
-    'Enable (people/animals)': ('开启（人物/动物）', '開啟（人物/動物）'),
+    'Enable (AF-C, auto-area)': ('开启（AF-C 自动区域）', '開啟（AF-C 自動區域）'),
     'Standard': ('标准', '標準'),
     'Enhanced': ('增强', '增強'),
     'Native crop': ('原厂裁切', '原廠裁切'),
@@ -121,6 +149,17 @@ TRANSLATIONS = {
     'Built in': ('固件内置', '韌體內建'),
     'Saved': ('已保存', '已儲存'),
     'Not saved': ('未保存', '未儲存'),
+    'Battery': ('电池电压', '電池電壓'),
+    'Focal length': ('当前焦距', '目前焦距'),
+    'Temp LSB': ('温度读数', '溫度讀數'),
+    'Uptime': ('开机时长', '開機時長'),
+    'Image pool': ('图像内存', '影像記憶體'),
+    'UI / View': ('视图状态', '檢視狀態'),
+    'Export log': ('导出日志', '匯出日誌'),
+    'Auto log': ('后台日志', '後台日誌'),
+    'Ready': ('就绪', '就緒'),
+    'Failed': ('失败', '失敗'),
+    'Inactive': ('未启用', '未啟用'),
     'Volume': ('音量', '音量'),
     'Enabled': ('启用声音', '啟用聲音'),
     'Sound file': ('声音文件', '聲音檔案'),
@@ -194,9 +233,12 @@ def prepare(plan, functions):
     slot_base, style_base = plan.image.words(0x104552c4, 2)
     if plan.image.read(style_base + UNICODE_STYLE*16, 4) != bytes.fromhex('0f240264'):
         raise ValueError('Unexpected native Unicode style')
+    if plan.image.read(style_base + UNICODE_OUTLINE_STYLE*16, 12) != bytes.fromhex('1324006402000000ff000000'):
+        raise ValueError('Unexpected native Unicode outline style')
     runtime_style = slot_base + 0xe10 + UNICODE_STYLE*16
-    functions['text'] = plan.alloc(bytes(192))
-    functions['text_ascii'] = plan.alloc(bytes(320))
+    runtime_outline_style = slot_base + 0xe10 + UNICODE_OUTLINE_STYLE*16
+    functions['text'] = plan.alloc(bytes(224))
+    functions['text_ascii'] = plan.alloc(bytes(352))
     functions['text_bind'] = plan.alloc(bytes(160))
     functions['text_entry'] = functions['text']
     functions['entry_select'] = plan.alloc(bytes(128))
@@ -212,28 +254,31 @@ def prepare(plan, functions):
     '''
     plan.put(functions['text_bind'], assemble(code, functions['text_bind'], 160))
     code = f'''
-        push {{r4-r6,lr}}; mov r4,r0; mov r5,r1; mov r6,r2;
+        push {{r4-r7,lr}}; mov r4,r0; mov r5,r1; mov r6,r2;
         {c('r0',LANGUAGE_KEY)} {native(0x10465984)}
         cmp r0,#{SIMPLIFIED}; beq hans; cmp r0,#{TRADITIONAL}; beq hant;
         ldr r0,[r4]; mov r1,r5; mov r2,r6; {native(0x10454efe)} b done;
-        hans: movs r6,#{HANS_FONT}; ldr r0,[r4,#4]; b chinese;
-        hant: movs r6,#{HANT_FONT}; ldr r0,[r4,#8];
-        chinese: mov r1,r5; movs r2,#{UNICODE_STYLE}; {native(0x10454f5a)}
-        {c('r0',runtime_style)} strb r6,[r0];
-        done: pop {{r4-r6,pc}};
+        hans: movs r7,#{HANS_FONT}; ldr r0,[r4,#4]; b chinese;
+        hant: movs r7,#{HANT_FONT}; ldr r0,[r4,#8];
+        chinese: mov r1,r5; cmp r6,#{OUTLINE_STYLE}; beq chinese_out;
+        movs r2,#{UNICODE_STYLE}; {native(0x10454f5a)}
+        {c('r0',runtime_style)} strb r7,[r0]; b done;
+        chinese_out: movs r2,#{UNICODE_OUTLINE_STYLE}; {native(0x10454f5a)}
+        {c('r0',runtime_outline_style)} strb r7,[r0];
+        done: pop {{r4-r7,pc}};
     '''
-    plan.put(functions['text'], assemble(code, functions['text'], 192))
+    plan.put(functions['text'], assemble(code, functions['text'], 224))
     # Runtime text (module output, card mod menus): ASCII in other languages; in Chinese
     # UTF-8 (Core API v6 mod menus pass Chinese text), converted to a bounded UTF-16 copy
     # for the Chinese fonts. ASCII is its own UTF-8. Sequences past the BMP and broken
     # ones show '?'; a stray continuation byte is skipped.
     code = f'''
-        push {{r4-r6,lr}}; sub sp,#56; mov r4,r0; mov r5,r1; mov r6,r2;
+        push {{r4-r7,lr}}; sub sp,#56; mov r4,r0; mov r5,r1; mov r6,r2;
         {c('r0',LANGUAGE_KEY)} {native(0x10465984)}
         cmp r0,#{SIMPLIFIED}; beq hans; cmp r0,#{TRADITIONAL}; beq hant;
         mov r0,r4; mov r1,r5; mov r2,r6; {native(0x10454efe)} b done;
-        hans: movs r6,#{HANS_FONT}; b chinese;
-        hant: movs r6,#{HANT_FONT};
+        hans: movs r7,#{HANS_FONT}; b chinese;
+        hant: movs r7,#{HANT_FONT};
         chinese: mov r0,sp; movs r2,#24;
         copy: ldrb r1,[r4],#1; cmp r1,#0x80; blo store;
         cmp r1,#0xC0; blo copy;
@@ -248,11 +293,14 @@ def prepare(plan, functions):
         bad: movs r1,#63;
         store: strh r1,[r0],#2; cmp r1,#0; beq put;
         subs r2,#1; bne copy; movs r1,#0; strh r1,[r0];
-        put: mov r0,sp; mov r1,r5; movs r2,#{UNICODE_STYLE}; {native(0x10454f5a)}
-        {c('r0',runtime_style)} strb r6,[r0];
-        done: add sp,#56; pop {{r4-r6,pc}};
+        put: mov r0,sp; mov r1,r5; cmp r6,#{OUTLINE_STYLE}; beq put_out;
+        movs r2,#{UNICODE_STYLE}; {native(0x10454f5a)}
+        {c('r0',runtime_style)} strb r7,[r0]; b done;
+        put_out: movs r2,#{UNICODE_OUTLINE_STYLE}; {native(0x10454f5a)}
+        {c('r0',runtime_outline_style)} strb r7,[r0];
+        done: add sp,#56; pop {{r4-r7,pc}};
     '''
-    plan.put(functions['text_ascii'], assemble(code, functions['text_ascii'], 320))
+    plan.put(functions['text_ascii'], assemble(code, functions['text_ascii'], 352))
     return TextResources(plan)
 
 

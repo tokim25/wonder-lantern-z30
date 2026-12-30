@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Wonder Lantern Z30 contributors
+# https://github.com/WonderLantern/wonder-lantern-z30
 """Unit and Unicorn emulation tests for the unified Z30/WL.CFG settings store."""
 import struct
 import sys
@@ -109,6 +112,35 @@ class UnifiedConfigEmulationTests(unittest.TestCase):
             self.assertEqual(fx2.call(self.cfg_read, (tag, scratch)), 1)
             self.assertEqual(struct.unpack('<4I', fx2.u.mem_read(scratch, 16)), expected)
         self.assertEqual(fx2.call(self.cfg_read, (0xDEADBEEF, scratch)), 0)
+
+    def test_soft_focus_and_shutter_sound_keep_their_own_records(self):
+        """Both used WLS1: 1.WAV came back as White Mist, 2.WAV as Black Mist, and soft focus reset the sound."""
+        from verify_sound_settings import Fixture
+        sound, soft = 0x31534C57, 0x31465357
+        image, report = build(self.stock, ['shutter-sound', 'soft-focus'])
+        functions = {}
+        for feature in report['features'].values():
+            if isinstance(feature, dict):
+                functions.update({k: v for k, v in feature.get('functions', {}).items() if k.startswith('soft_')})
+        ensure = int(report['features']['menu_framework']['functions']['ensure'], 16)
+
+        def boot(files):
+            fx = Fixture(self.stock, image, report, files, properties={})
+            fx.call(ensure)
+            return fx, fx.call(int(functions['soft_get'], 16))
+
+        for record in ((1, 1, 0, 0), (1, 2, 3, 0), (0, 1, 0, 0)):
+            with self.subTest(record=record):
+                files = {CFG_CAMERA_PATH: pack_config({sound: record})}
+                fx, state = boot(files)
+                self.assertEqual(struct.unpack('<I', fx.u.mem_read(state, 4))[0], 0)
+                fx.u.mem_write(state, struct.pack('<I', 2))
+                fx.u.mem_write(state + 8, struct.pack('<I', 2))
+                self.assertEqual(fx.call(int(functions['soft_save'], 16)), 1)
+                self.assertEqual(unpack_config(files[CFG_CAMERA_PATH]), {sound: record, soft: (2, 2, 0, 0)})
+                fx, state = boot(dict(files))
+                style, _, level = struct.unpack('<3I', fx.u.mem_read(state, 12))
+                self.assertEqual((style, level), (2, 2))
 
     def test_legacy_file_fallback_restores_on_upgrade(self):
         # Legacy 16-byte WL-ZEBRA.CFG (enabled=0, selected=1)
